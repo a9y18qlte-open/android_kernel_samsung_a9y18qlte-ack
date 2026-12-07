@@ -32,6 +32,7 @@ struct sdm660_int_snd_data {
 	uint32_t sec_tdm_clk_count;
 	uint32_t int0_mi2s_clk_count;
 	uint32_t int3_mi2s_clk_count;
+	uint32_t ter_mi2s_clk_count;
 };
 
 static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
@@ -113,6 +114,21 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 		snd_soc_dai_set_fmt(cpu, SND_SOC_DAIFMT_CBP_CFP);
 
 		break;
+	case TERTIARY_MI2S_RX:
+		data->ter_mi2s_clk_count++;
+		if (data->ter_mi2s_clk_count == 1)
+			snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
+				MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+
+		snd_soc_dai_set_fmt(cpu, SND_SOC_DAIFMT_CBP_CFP);
+
+		for_each_rtd_codec_dais(rtd, i, codec)
+			snd_soc_dai_set_fmt(codec, SND_SOC_DAIFMT_I2S
+						 | SND_SOC_DAIFMT_CBC_CFC
+						 | SND_SOC_DAIFMT_NB_NF);
+
+		break;
 	default:
 		dev_err(cpu->dev, "unimplemented afe dai\n");
 		return -ENOSYS;
@@ -157,6 +173,14 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 		if (data->int3_mi2s_clk_count == 0)
 			snd_soc_dai_set_sysclk(cpu,
 				Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT,
+				0, SNDRV_PCM_STREAM_PLAYBACK);
+
+		break;
+	case TERTIARY_MI2S_RX:
+		data->ter_mi2s_clk_count--;
+		if (data->ter_mi2s_clk_count == 0)
+			snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
 				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
@@ -223,6 +247,7 @@ static int snd_sdm660_int_hw_params(struct snd_pcm_substream *stream,
 		break;
 	case INT0_MI2S_RX:
 	case INT3_MI2S_TX:
+	case TERTIARY_MI2S_RX:
 	default:
 		break;
 	}
