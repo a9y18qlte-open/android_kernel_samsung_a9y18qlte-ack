@@ -2,6 +2,7 @@
 // Copyright (c) 2017-18 Linaro Limited
 
 #include <linux/delay.h>
+#include <linux/io.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -12,6 +13,13 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_PS_HOLD_RESET_CTL		0x5a
+#define PON_PS_HOLD_RESET_CTL2		0x5b
+#define PON_PS_HOLD_RESET_EN		BIT(7)
+#define PON_PS_HOLD_TYPE_MASK		GENMASK(3, 0)
+#define PON_PS_HOLD_TYPE_WARM_RESET	0x1
+#define PON_KPDPWR_RESIN_S2_CTL		0x4a
+#define PON_KPDPWR_RESIN_S2_CTL2	0x4b
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
@@ -25,7 +33,38 @@ struct qcom_pon {
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
 	long reason_shift;
+	u32 recovery_magic;
+	void __iomem *imem_restart_reason;
 };
+
+static int qcom_pon_restart_prio = SYS_OFF_PRIO_HIGH;
+static bool restart_to_recovery;
+module_param(restart_to_recovery, bool, 0644);
+MODULE_PARM_DESC(restart_to_recovery, "Boot recovery after every restart, including panics");
+
+static int qcom_pon_restart(struct sys_off_data *data)
+{
+	struct qcom_pon *pon = data->cb_data;
+	u32 base = pon->baseaddr;
+
+	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL2,
+			   PON_PS_HOLD_RESET_EN, 0);
+	udelay(500);
+	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL,
+			   PON_PS_HOLD_TYPE_MASK, PON_PS_HOLD_TYPE_WARM_RESET);
+	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL2,
+			   PON_PS_HOLD_RESET_EN, PON_PS_HOLD_RESET_EN);
+
+	if (restart_to_recovery && pon->recovery_magic && pon->reason_shift)
+		regmap_update_bits(pon->regmap, base + PON_SOFT_RB_SPARE,
+				   GENMASK(7, pon->reason_shift),
+				   pon->recovery_magic << pon->reason_shift);
+
+	if (restart_to_recovery && pon->imem_restart_reason)
+		writel(0x77665502, pon->imem_restart_reason);
+
+	return NOTIFY_DONE;
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -78,6 +117,48 @@ static int qcom_pon_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "can't register reboot mode\n");
 			return error;
 		}
+	}
+
+	of_property_read_u32(pdev->dev.of_node, "mode-recovery",
+			     &pon->recovery_magic);
+
+	{
+		u32 imem;
+
+		if (!of_property_read_u32(pdev->dev.of_node,
+					  "qcom,imem-restart-reason", &imem))
+			pon->imem_restart_reason = devm_ioremap(&pdev->dev, imem, 4);
+	}
+
+	if (of_property_read_bool(pdev->dev.of_node, "qcom,s2-warm-reset")) {
+		u32 b = pon->baseaddr;
+		unsigned int ctl = 0, ctl2 = 0;
+
+		regmap_update_bits(pon->regmap, b + PON_KPDPWR_RESIN_S2_CTL2,
+				   PON_PS_HOLD_RESET_EN, 0);
+		udelay(500);
+		regmap_update_bits(pon->regmap, b + PON_KPDPWR_RESIN_S2_CTL,
+				   PON_PS_HOLD_TYPE_MASK, PON_PS_HOLD_TYPE_WARM_RESET);
+		regmap_update_bits(pon->regmap, b + PON_KPDPWR_RESIN_S2_CTL2,
+				   PON_PS_HOLD_RESET_EN, PON_PS_HOLD_RESET_EN);
+		regmap_update_bits(pon->regmap, b + PON_PS_HOLD_RESET_CTL2,
+				   PON_PS_HOLD_RESET_EN, 0);
+		udelay(500);
+		regmap_update_bits(pon->regmap, b + PON_PS_HOLD_RESET_CTL,
+				   PON_PS_HOLD_TYPE_MASK, PON_PS_HOLD_TYPE_WARM_RESET);
+		regmap_update_bits(pon->regmap, b + PON_PS_HOLD_RESET_CTL2,
+				   PON_PS_HOLD_RESET_EN, PON_PS_HOLD_RESET_EN);
+		regmap_read(pon->regmap, b + PON_KPDPWR_RESIN_S2_CTL, &ctl);
+		regmap_read(pon->regmap, b + PON_KPDPWR_RESIN_S2_CTL2, &ctl2);
+		dev_info(&pdev->dev, "kpdpwr+resin s2 ctl=%#x ctl2=%#x\n", ctl, ctl2);
+	}
+
+	if (of_property_read_bool(pdev->dev.of_node, "qcom,warm-reset")) {
+		error = devm_register_sys_off_handler(&pdev->dev,
+				SYS_OFF_MODE_RESTART, qcom_pon_restart_prio--,
+				qcom_pon_restart, pon);
+		if (error)
+			return error;
 	}
 
 	platform_set_drvdata(pdev, pon);
