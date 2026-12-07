@@ -7,18 +7,19 @@
  * kernel (dsi_panel_S6E3FA7_AMS628RF01_fhd_octa_cmd.dtsi and the board's
  * dsi_panel_pwr_supply_samsung node).
  *
- * Brightness is set through the AOR (B1h) only, with the 256-step AID table
- * of the stock driver (samsung,aid_subdivision_tx_cmds_revA) and the fixed
- * maximum gamma. The stock driver also changes gamma and ELVSS per level
- * (smart dimming from the panel's MTP); that is not ported.
+ * Brightness follows the stock driver: 256-step AOR (B1h) and IRC (B8h)
+ * tables, ELVSS (B5h) per candela step and a gamma (CAh) per candela step
+ * computed from the panel's MTP offsets (Samsung smart dimming, rev C data).
  */
 
 #include <linux/backlight.h>
+#include <linux/math64.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
 
 #include <video/mipi_display.h>
 
@@ -32,48 +33,21 @@ static const struct regulator_bulk_data ams628rf01_supplies[] = {
 	{ .supply = "vci" },	/* 3.0 V */
 };
 
+#define AMS628RF01_GAMMA_LEN	33
+
 struct ams628rf01 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	u8 level;
+	bool otp_read;
+	u8 elvss_otp;
+	u8 irc_otp[2];
+	u8 (*gamma)[AMS628RF01_GAMMA_LEN];
 };
 
-static const u16 ams628rf01_aor[256] = {
-	0x89f, 0x89d, 0x89b, 0x899, 0x892, 0x890, 0x88e, 0x88c,
-	0x88a, 0x888, 0x886, 0x87e, 0x87c, 0x87a, 0x878, 0x876,
-	0x874, 0x872, 0x86c, 0x86a, 0x868, 0x866, 0x864, 0x862,
-	0x860, 0x85a, 0x858, 0x856, 0x854, 0x852, 0x850, 0x84e,
-	0x846, 0x844, 0x842, 0x835, 0x828, 0x81e, 0x814, 0x80b,
-	0x802, 0x7f5, 0x7e7, 0x7de, 0x7d4, 0x7c5, 0x7b6, 0x7a7,
-	0x798, 0x78e, 0x784, 0x77b, 0x772, 0x765, 0x758, 0x745,
-	0x733, 0x71a, 0x70f, 0x705, 0x6fc, 0x6f4, 0x6dd, 0x6c5,
-	0x6bc, 0x6b3, 0x69c, 0x685, 0x66e, 0x658, 0x644, 0x62d,
-	0x616, 0x609, 0x5fc, 0x5da, 0x5b8, 0x5a5, 0x593, 0x57c,
-	0x565, 0x545, 0x525, 0x505, 0x4e5, 0x4c3, 0x4a2, 0x47e,
-	0x45a, 0x438, 0x416, 0x3e7, 0x3b8, 0x389, 0x35a, 0x382,
-	0x359, 0x37f, 0x359, 0x386, 0x359, 0x383, 0x359, 0x381,
-	0x359, 0x386, 0x359, 0x37c, 0x359, 0x387, 0x359, 0x37e,
-	0x359, 0x387, 0x359, 0x37f, 0x359, 0x382, 0x359, 0x385,
-	0x359, 0x382, 0x359, 0x384, 0x359, 0x381, 0x359, 0x371,
-	0x347, 0x337, 0x328, 0x318, 0x309, 0x2f9, 0x2e9, 0x2da,
-	0x2cb, 0x2bd, 0x2ae, 0x29f, 0x290, 0x282, 0x273, 0x262,
-	0x251, 0x240, 0x230, 0x21f, 0x20e, 0x1fd, 0x1f0, 0x1e2,
-	0x1d5, 0x1c8, 0x1bb, 0x1ad, 0x1a0, 0x193, 0x15c, 0x14d,
-	0x13e, 0x12f, 0x120, 0x111, 0x102, 0x0f3, 0x15e, 0x151,
-	0x143, 0x136, 0x129, 0x11b, 0x10e, 0x100, 0x0f3, 0x15e,
-	0x151, 0x143, 0x136, 0x129, 0x11b, 0x10e, 0x100, 0x0f3,
-	0x15f, 0x153, 0x147, 0x13b, 0x12f, 0x123, 0x117, 0x10b,
-	0x0ff, 0x0f3, 0x14b, 0x13f, 0x132, 0x126, 0x119, 0x10c,
-	0x100, 0x0f3, 0x14e, 0x142, 0x137, 0x12c, 0x120, 0x115,
-	0x10a, 0x0fe, 0x0f3, 0x149, 0x13e, 0x134, 0x129, 0x11e,
-	0x113, 0x109, 0x0fe, 0x0f3, 0x110, 0x107, 0x0fd, 0x0f3,
-	0x113, 0x108, 0x0fd, 0x0f2, 0x0e1, 0x0d0, 0x0bf, 0x0af,
-	0x09f, 0x090, 0x080, 0x079, 0x072, 0x06c, 0x065, 0x05b,
-	0x052, 0x048, 0x03e, 0x031, 0x026, 0x01b, 0x010, 0x034,
-	0x028, 0x01c, 0x010, 0x030, 0x025, 0x01b, 0x010, 0x010,
-};
+#include "panel-samsung-s6e3fa7-ams628rf01-tables.h"
 
 static inline struct ams628rf01 *to_ams628rf01(struct drm_panel *panel)
 {
@@ -94,11 +68,278 @@ static void ams628rf01_reset(struct ams628rf01 *ctx)
 #define ams628rf01_test_key_on(ctx)  mipi_dsi_dcs_write_seq_multi(ctx, 0xf0, 0x5a, 0x5a)
 #define ams628rf01_test_key_off(ctx) mipi_dsi_dcs_write_seq_multi(ctx, 0xf0, 0xa5, 0xa5)
 
-static void ams628rf01_write_aor(struct mipi_dsi_multi_context *dsi_ctx, u8 level)
-{
-	u8 buf[3] = { 0xb1, ams628rf01_aor[level] >> 8, ams628rf01_aor[level] & 0xff };
+/* Smart dimming, after ss_dsi_smart_dimming_S6E3FA7_AMS628RF01.c */
+enum { VT, V1, V7, V11, V23, V35, V51, V87, V151, V203, V255, V_MAX };
 
-	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, buf, sizeof(buf));
+#define VREG		27262976	/* 6.5 V << 22 */
+#define MAX_GAMMA_STEP	(ARRAY_SIZE(ams628rf01_levels) - 1)
+
+static const u8 ams628rf01_tp[V_MAX] = { 0, 1, 7, 11, 23, 35, 51, 87, 151, 203, 255 };
+
+static const u8 ams628rf01_vt_coeff[16] = {
+	0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 138, 148, 158, 168, 178, 186,
+};
+
+/* numerator, denominator */
+static const u16 ams628rf01_frac[V_MAX][2] = {
+	{ 0, 860 }, { 0, 256 }, { 64, 320 }, { 64, 320 }, { 64, 320 }, { 64, 320 },
+	{ 64, 320 }, { 64, 320 }, { 64, 320 }, { 64, 320 }, { 129, 860 },
+};
+
+struct ams628rf01_sd {
+	int mtp[V_MAX][3];
+	int out[V_MAX][3];
+	int gray[256][3];
+};
+
+static int ams628rf01_sm(u8 v)
+{
+	return v & 0x80 ? -(v & 0x7f) : v;
+}
+
+static void ams628rf01_parse_mtp(struct ams628rf01_sd *sd, const u8 *m)
+{
+	int i, j, k = 5;
+
+	for (j = 0; j < 3; j++)
+		sd->mtp[V255][j] = m[0] & BIT(2 - j) ? -m[2 + j] : m[2 + j];
+	for (i = V203; i > VT; i--)
+		for (j = 0; j < 3; j++)
+			sd->mtp[i][j] = ams628rf01_sm(m[k++]);
+	sd->mtp[VT][0] = m[0] >> 4;
+	sd->mtp[VT][1] = m[1] >> 4;
+	sd->mtp[VT][2] = m[1] & 0xf;
+}
+
+/* top - (top - next) * num / den */
+static int ams628rf01_tp_volt(int top, int next, int num, int den)
+{
+	u64 r = div_u64((u64)num << 22, den);
+
+	return top - (int)(((u64)(top - next) * r) >> 22);
+}
+
+/* (top - v) * den / (top - next) - num */
+static int ams628rf01_tp_code(int top, int v, int next, const u16 *f)
+{
+	return div64_s64((s64)(top - v) * f[1], top - next) - f[0];
+}
+
+static void ams628rf01_gray_scale(struct ams628rf01_sd *sd)
+{
+	int i, j, k;
+
+	for (j = 0; j < 3; j++) {
+		sd->out[VT][j] = ams628rf01_tp_volt(VREG, 0, ams628rf01_vt_coeff[sd->mtp[VT][j] & 0xf],
+						    ams628rf01_frac[VT][1]);
+		sd->out[V255][j] = ams628rf01_tp_volt(VREG, 0, ams628rf01_frac[V255][0] +
+						      sd->mtp[V255][j] + 0x100, ams628rf01_frac[V255][1]);
+		for (i = V203; i >= V1; i--)
+			sd->out[i][j] = ams628rf01_tp_volt(i >= V11 ? sd->out[VT][j] : VREG,
+							   sd->out[i + 1][j],
+							   ams628rf01_frac[i][0] + sd->mtp[i][j] + 0x80,
+							   ams628rf01_frac[i][1]);
+
+		sd->gray[0][j] = VREG;
+		for (i = V1; i < V_MAX; i++) {
+			int lo = ams628rf01_tp[i - 1], hi = ams628rf01_tp[i];
+			int up = i == V1 ? VREG : sd->out[i - 1][j];
+
+			sd->gray[hi][j] = sd->out[i][j];
+			for (k = lo + 1; k < hi; k++)
+				sd->gray[k][j] = sd->out[i][j] +
+					(int)(div_u64((u64)(up - sd->out[i][j]) * (hi - k) << 22, hi - lo) >> 22);
+		}
+	}
+}
+
+static int ams628rf01_search(s64 l)
+{
+	int i;
+
+	for (i = 0; i < 255; i++) {
+		s64 d1 = l - ams628rf01_curve_2p2[i];
+		s64 d2 = l - ams628rf01_curve_2p2[i + 1];
+
+		if (d2 < 0)
+			return d1 + d2 <= 0 ? i : i + 1;
+		if (!d1)
+			return i;
+		if (!d2)
+			return i + 1;
+	}
+
+	return 255;
+}
+
+static void ams628rf01_step_gamma(const struct ams628rf01_sd *sd, int step, u8 *res)
+{
+	const struct ams628rf01_level *l = &ams628rf01_levels[step];
+	int mg[V_MAX], s[35] = { 0 };
+	int i, j, k = 0;
+
+	mg[VT] = 0;
+	mg[V1] = 1;
+	for (i = V7; i < V_MAX; i++)
+		mg[i] = clamp(ams628rf01_search((s64)ams628rf01_coeff_2p15[ams628rf01_tp[i]] * l->base) +
+			      l->grad[V255 - i], 0, 255);
+
+	for (j = 0; j < 3; j++) {
+		int v = div_u64((u64)(VREG - sd->gray[mg[V255]][j]) * ams628rf01_frac[V255][1], VREG) -
+			ams628rf01_frac[V255][0];
+
+		/* as stock: colour shift and MTP offset each truncate to 16 bits */
+		v = (v >> 8 & 0xff) << 8 | (v & 0xff);
+		v += l->rgb[j];
+		v = ((v / 256) & 0xff) << 8 | (v & 0xff);
+		v -= sd->mtp[V255][j];
+		s[k++] = (v / 256) & 0xff;
+		s[k++] = v & 0xff;
+	}
+	for (i = V203; i >= V1; i--)
+		for (j = 0; j < 3; j++, k++) {
+			int v = ams628rf01_tp_code(i >= V11 ? sd->out[VT][j] : VREG,
+						   sd->gray[mg[i]][j], sd->gray[mg[i + 1]][j],
+						   ams628rf01_frac[i]);
+
+			if (i > V1)
+				v += l->rgb[k - 3];
+			s[k] = clamp(v - sd->mtp[i][j], 0, 255);
+		}
+
+	/* FA7 layout: VT and the V255 MSBs packed into the first two bytes */
+	res[0] = (s[0] & 0xf) << 2 | (s[2] & 0xf) << 1 | (s[4] & 0xf);
+	res[1] = 0;
+	res[2] = s[1];
+	res[3] = s[3];
+	res[4] = 0;
+	res[5] = s[5];
+	for (k = 6; k < AMS628RF01_GAMMA_LEN; k++)
+		res[k] = s[k];
+}
+
+static int ams628rf01_build_gamma(struct ams628rf01 *ctx, const u8 *mtp)
+{
+	struct device *dev = &ctx->dsi->dev;
+	struct ams628rf01_sd *sd;
+	int i;
+
+	if (!ctx->gamma) {
+		ctx->gamma = devm_kcalloc(dev, ARRAY_SIZE(ams628rf01_levels),
+					  AMS628RF01_GAMMA_LEN, GFP_KERNEL);
+		if (!ctx->gamma)
+			return -ENOMEM;
+	}
+
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL);
+	if (!sd)
+		return -ENOMEM;
+
+	ams628rf01_parse_mtp(sd, mtp);
+	ams628rf01_gray_scale(sd);
+	for (i = 0; i < MAX_GAMMA_STEP; i++)
+		ams628rf01_step_gamma(sd, i, ctx->gamma[i]);
+	kfree(sd);
+
+	/* the top step is the panel's calibrated maximum gamma */
+	memset(ctx->gamma[MAX_GAMMA_STEP], 0x80, AMS628RF01_GAMMA_LEN);
+	memset(ctx->gamma[MAX_GAMMA_STEP], 0, 6);
+	ctx->gamma[MAX_GAMMA_STEP][0] = 0x07;
+
+	dev_dbg(dev, "gamma 2cd: %*ph\n", AMS628RF01_GAMMA_LEN, ctx->gamma[0]);
+
+	return 0;
+}
+
+/* Read len bytes of reg from offset off; the DDI returns at most 10 per read. */
+static int ams628rf01_read(struct ams628rf01 *ctx, u8 reg, u8 off, u8 *buf, int len)
+{
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	int pos, n, ret;
+
+	for (pos = 0; pos < len; pos += n) {
+		n = min(len - pos, 10);
+		ret = mipi_dsi_dcs_write(dsi, 0xb0, (u8[]){ off + pos }, 1);
+		if (ret < 0)
+			return ret;
+		ret = mipi_dsi_set_maximum_return_packet_size(dsi, n);
+		if (ret < 0)
+			return ret;
+		ret = mipi_dsi_dcs_read(dsi, reg, buf + pos, n);
+		if (ret < 0)
+			return ret;
+		if (ret != n)
+			return -EIO;
+	}
+
+	return 0;
+}
+
+static void ams628rf01_read_otp(struct ams628rf01 *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 mtp[32];
+	int ret;
+
+	ams628rf01_test_key_on(&dsi_ctx);
+	ret = dsi_ctx.accum_err;
+	if (!ret)
+		ret = ams628rf01_read(ctx, 0xc8, 0, mtp, sizeof(mtp));
+	if (!ret)
+		ret = ams628rf01_read(ctx, 0xb5, 22, &ctx->elvss_otp, 1);
+	if (!ret)
+		ret = ams628rf01_read(ctx, 0xb8, 0, ctx->irc_otp, 2);
+	ams628rf01_test_key_off(&dsi_ctx);
+	if (ret) {
+		dev_warn(dev, "failed to read OTP, using fixed gamma: %d\n", ret);
+		return;
+	}
+
+	dev_dbg(dev, "mtp %*ph elvss %02x irc %02x %02x\n", (int)sizeof(mtp), mtp,
+		ctx->elvss_otp, ctx->irc_otp[0], ctx->irc_otp[1]);
+	if (!ams628rf01_build_gamma(ctx, mtp))
+		ctx->otp_read = true;
+}
+
+static int ams628rf01_step(u8 level)
+{
+	int i;
+
+	for (i = 0; i < MAX_GAMMA_STEP; i++)
+		if (level <= ams628rf01_levels[i].bl_max)
+			break;
+
+	return i;
+}
+
+/* AOR, ELVSS, IRC and gamma for a level; caller holds the test key. */
+static void ams628rf01_write_level(struct ams628rf01 *ctx,
+				   struct mipi_dsi_multi_context *dsi_ctx, u8 level)
+{
+	const struct ams628rf01_level *l = &ams628rf01_levels[ams628rf01_step(level)];
+	u8 aor[3] = { 0xb1, ams628rf01_aor[level] >> 8, ams628rf01_aor[level] & 0xff };
+	u8 elvss[24] = { 0xb5, 0x19, l->elvss[0], l->elvss[1] };
+	u8 irc[34] = { 0xb8 };
+	u8 gamma[1 + AMS628RF01_GAMMA_LEN] = { 0xca, 0x07 };
+
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, aor, sizeof(aor));
+
+	memcpy(elvss + 4, ams628rf01_elvss_fixed, sizeof(ams628rf01_elvss_fixed));
+	elvss[23] = ctx->elvss_otp;
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, elvss, sizeof(elvss));
+
+	irc[1] = ctx->irc_otp[0];
+	irc[2] = ctx->irc_otp[1];
+	memcpy(irc + 3, ams628rf01_irc_fixed, sizeof(ams628rf01_irc_fixed));
+	memcpy(irc + 25, ams628rf01_irc[level], sizeof(ams628rf01_irc[level]));
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, irc, sizeof(irc));
+
+	if (ctx->otp_read)
+		memcpy(gamma + 1, ctx->gamma[ams628rf01_step(level)], AMS628RF01_GAMMA_LEN);
+	else
+		memset(gamma + 7, 0x80, AMS628RF01_GAMMA_LEN - 6);
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, gamma, sizeof(gamma));
 }
 
 static int ams628rf01_on(struct ams628rf01 *ctx)
@@ -135,20 +376,13 @@ static int ams628rf01_on(struct ams628rf01 *ctx)
 				     0x09, 0x10, 0xc8, 0x21, 0x80, 0x11, 0x26, 0xd4);
 	ams628rf01_test_key_off(&dsi_ctx);
 
-	/* Gamma 2.2 (MTP default offsets), AOR 0%, ELVSS */
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
+	if (!ctx->otp_read)
+		ams628rf01_read_otp(ctx);
+
 	ams628rf01_test_key_on(&dsi_ctx);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xca,
-				     0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
-				     0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-				     0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-				     0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-				     0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-				     0x80, 0x80, 0x80);
-	ams628rf01_write_aor(&dsi_ctx, ctx->level);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb5,
-				     0x19, 0xdc, 0x0a, 0x01, 0x34, 0x67, 0x9a, 0xcd,
-				     0x01, 0x22, 0x33, 0x44, 0xc0, 0x00, 0x09, 0x99,
-				     0x33, 0x13, 0x01, 0x11, 0x10, 0x00, 0x00);
+	ams628rf01_write_level(ctx, &dsi_ctx, ctx->level);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);	/* gamma/AID update */
 	ams628rf01_test_key_off(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 80);
@@ -231,7 +465,7 @@ static int ams628rf01_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	ams628rf01_test_key_on(&dsi_ctx);
-	ams628rf01_write_aor(&dsi_ctx, ctx->level);
+	ams628rf01_write_level(ctx, &dsi_ctx, ctx->level);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 	ams628rf01_test_key_off(&dsi_ctx);
 
