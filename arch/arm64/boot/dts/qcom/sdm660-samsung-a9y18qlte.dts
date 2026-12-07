@@ -215,6 +215,10 @@
 
 &qusb2phy0 {
 	status = "okay";
+
+	vdd-supply = <&vreg_l1b_0p925>;
+	vdda-pll-supply = <&vreg_l10a_1p8>;
+	vdda-phy-dpdm-supply = <&vreg_l7b_3p125>;
 };
 
 &tlmm {
@@ -223,6 +227,10 @@
 
 &usb3 {
 	qcom,select-utmi-as-pipe-clk;
+
+	interconnects = <&a2noc MASTER_USB3 &bimc SLAVE_EBI>,
+			<&gnoc MASTER_APSS_PROC &cnoc SLAVE_USB3_0>;
+	interconnect-names = "usb-ddr", "apps-usb";
 
 	status = "okay";
 };
