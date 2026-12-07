@@ -127,3 +127,4 @@ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
 obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
 obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 obj-$(CONFIG_BATTERY_SM5705)	+= sm5705_fuel_gauge.o
+obj-$(CONFIG_CHARGER_SM5705)	+= sm5705_charger.o
