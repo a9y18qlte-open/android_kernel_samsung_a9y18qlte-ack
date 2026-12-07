@@ -282,6 +282,10 @@
 	};
 };
 
+&adreno_gpu {
+	status = "okay";
+};
+
 &blsp_i2c4 {
 	status = "okay";
 
