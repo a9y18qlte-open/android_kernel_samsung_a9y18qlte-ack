@@ -780,6 +780,14 @@
 			reg = <0x60>;
 
 			regulators {
+				s2dos03_ldo1: ldo1 {
+					/* sensor VDD; 1.8 V OTP */
+					regulator-name = "s2dos03-ldo1";
+					regulator-min-microvolt = <1800000>;
+					regulator-max-microvolt = <1800000>;
+					regulator-always-on;
+				};
+
 				s2dos03_ldo3: ldo3 {
 					/* touch AVDD; voltage left at the OTP default */
 					regulator-name = "s2dos03-ldo3";
