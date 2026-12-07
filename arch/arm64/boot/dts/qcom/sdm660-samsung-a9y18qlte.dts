@@ -460,9 +460,6 @@
 	status = "okay";
 };
 
-&cdsp_smmu {
-	status = "disabled";
-};
 
 &rpm_requests {
 	regulators-0 {
