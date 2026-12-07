@@ -1445,6 +1445,14 @@ config REGULATOR_RTQ2208
 	  and two ldos. It features wide output voltage range from 0.4V to 2.05V
 	  and the capability to configure the corresponding power stages.
 
+config REGULATOR_S2DOS03
+	tristate "Samsung S2DOS03 voltage regulator"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Driver for the Samsung S2DOS03 display/touch power IC (4 LDOs and
+	  one buck), as used in the Samsung Galaxy A9 (2018).
+
 config REGULATOR_S2DOS05
 	tristate "Samsung S2DOS05 voltage regulator"
 	depends on MFD_SEC_CORE || COMPILE_TEST
