@@ -145,6 +145,21 @@ struct point_coord {
 	u8	angle;
 };
 
+/* Touch mode 0 (ZT75xx firmware): 6-byte coordinate records */
+struct point_coord_m0 {
+	__le16	x;
+	__le16	y;
+	u8	width;
+	u8	sub_status;
+} __packed;
+
+struct touch_event_m0 {
+	__le16	status;
+	u8	finger_mask;
+	u8	time_stamp;
+	struct point_coord_m0 point_coord[MAX_SUPPORTED_FINGER_NUM];
+} __packed;
+
 struct touch_event {
 	__le16	status;
 	u8	finger_mask;
@@ -248,7 +263,7 @@ static int zinitix_init_touch(struct bt541_ts_data *bt541)
 						ZINITIX_DATA_VERSION_REG);
 		bt541->have_versioninfo = true;
 
-		dev_dbg(&client->dev,
+		dev_info(&client->dev,
 			"chip revision %04x firmware version %04x regdata version %04x\n",
 			bt541->chip_revision, bt541->firmware_version,
 			bt541->regdata_version);
@@ -283,6 +298,13 @@ static int zinitix_init_touch(struct bt541_ts_data *bt541)
 		return error;
 	}
 
+	/*
+	 * Mode 0 (ZT75xx): the firmware keeps its own resolution and finger
+	 * count, the stock driver only sets the touch mode.
+	 */
+	if (bt541->zinitix_mode == 0)
+		goto set_touch_mode;
+
 	/* initialize */
 	error = zinitix_write_u16(client, ZINITIX_X_RESOLUTION,
 				  bt541->prop.max_x);
@@ -309,6 +331,7 @@ static int zinitix_init_touch(struct bt541_ts_data *bt541)
 	if (error)
 		return error;
 
+set_touch_mode:
 	error = zinitix_write_u16(client, ZINITIX_TOUCH_MODE,
 				  bt541->zinitix_mode);
 	if (error)
@@ -452,11 +475,30 @@ static irqreturn_t zinitix_ts_irq_handler(int irq, void *bt541_handler)
 
 	memset(&touch_event, 0, sizeof(struct touch_event));
 
-	error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
-				  &touch_event, sizeof(struct touch_event));
-	if (error) {
-		dev_err(&client->dev, "Failed to read in touchpoint struct\n");
-		goto out;
+	if (bt541->zinitix_mode == 0) {
+		struct touch_event_m0 ev0;
+
+		error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
+					  &ev0, sizeof(ev0));
+		if (error) {
+			dev_err(&client->dev, "Failed to read in touchpoint struct\n");
+			goto out;
+		}
+		touch_event.status = ev0.status;
+		touch_event.finger_mask = ev0.finger_mask;
+		for (i = 0; i < MAX_SUPPORTED_FINGER_NUM; i++) {
+			touch_event.point_coord[i].x = ev0.point_coord[i].x;
+			touch_event.point_coord[i].y = ev0.point_coord[i].y;
+			touch_event.point_coord[i].width = ev0.point_coord[i].width;
+			touch_event.point_coord[i].sub_status = ev0.point_coord[i].sub_status;
+		}
+	} else {
+		error = zinitix_read_data(bt541->client, ZINITIX_POINT_STATUS_REG,
+					  &touch_event, sizeof(struct touch_event));
+		if (error) {
+			dev_err(&client->dev, "Failed to read in touchpoint struct\n");
+			goto out;
+		}
 	}
 
 	if (le16_to_cpu(touch_event.status) & BIT_ICON_EVENT) {
@@ -684,13 +726,13 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		bt541->zinitix_mode = DEFAULT_TOUCH_POINT_MODE;
 	}
 
-	if (bt541->zinitix_mode != 2) {
+	if (bt541->zinitix_mode != 0 && bt541->zinitix_mode != 2) {
 		/*
 		 * If there are devices that don't support mode 2, support
 		 * for other modes (0, 1) will be needed.
 		 */
 		dev_err(&client->dev,
-			"Malformed zinitix,mode property, must be 2 (supplied: %d)\n",
+			"Malformed zinitix,mode property, must be 0 or 2 (supplied: %d)\n",
 			bt541->zinitix_mode);
 		return -EINVAL;
 	}
