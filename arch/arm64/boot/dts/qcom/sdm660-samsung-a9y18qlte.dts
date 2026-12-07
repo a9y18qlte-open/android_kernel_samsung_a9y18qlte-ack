@@ -142,7 +142,71 @@
 	};
 };
 
+/* Throttle both clusters (cpu0 node = gold cluster, cpu4 node = silver) */
+/ {
+	thermal-zones {
+		cpu0-thermal {
+			cooling-maps {
+				map0 {
+					trip = <&cpu0_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		cpu1-thermal {
+			cooling-maps {
+				map0 {
+					trip = <&cpu1_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		cpu2-thermal {
+			cooling-maps {
+				map0 {
+					trip = <&cpu2_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		cpu3-thermal {
+			cooling-maps {
+				map0 {
+					trip = <&cpu3_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		pwr-cluster-thermal {
+			cooling-maps {
+				map0 {
+					trip = <&pwr_cluster_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
 &soc {
+	cpufreq@179c0000 {
+		compatible = "qcom,sdm660-osm-cprh";
+		reg = <0x179c0000 0x4000>,	/* OSM, both clusters */
+		      <0x179d1000 0x1000>,	/* APCS common */
+		      <0x179c8000 0x4000>,	/* pwrcl CPRh */
+		      <0x179c4000 0x4000>,	/* perfcl CPRh */
+		      <0x00784130 0x8>,		/* speed bin fuse */
+		      <0x17912000 0x1000>,	/* pwrcl L2 SAW */
+		      <0x17812000 0x1000>;	/* perfcl L2 SAW */
+		clocks = <&gcc GCC_HMSS_RBCPR_CLK>, <&gcc HMSS_GPLL0_CLK_SRC>;
+		clock-names = "rbcpr", "gpll0";
+	};
+
 	watchdog@17817000 {
 		compatible = "qcom,apss-wdt-sdm660", "qcom,kpss-wdt";
 		reg = <0x17817000 0x1000>;
@@ -213,6 +277,10 @@
 		vccq2-supply = <&vreg_l8a_1p8>;
 		vccq2-max-microamp = <600000>;
 	};
+};
+
+&cpu_clock_osm {
+	status = "disabled";
 };
 
 &adsp_pil {
