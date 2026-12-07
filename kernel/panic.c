@@ -619,10 +619,14 @@ void vpanic(const char *fmt, va_list args)
 EXPORT_SYMBOL(vpanic);
 
 /* Identical to vpanic(), except it takes variadic arguments instead of va_list */
+unsigned long a9_panic_ra;
+
 void panic(const char *fmt, ...)
 {
 	va_list args;
 
+	if (!a9_panic_ra)
+		a9_panic_ra = (unsigned long)__builtin_return_address(0);
 	va_start(args, fmt);
 	vpanic(fmt, args);
 	va_end(args);

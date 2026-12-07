@@ -104,6 +104,11 @@
 #include <linux/pidfs.h>
 #include <linux/ptdump.h>
 #include <linux/time_namespace.h>
+#include <linux/rtc.h>
+#include <linux/kdebug.h>
+#include <linux/panic_notifier.h>
+#include <asm/sections.h>
+#include <asm/irq_regs.h>
 #include <net/net_namespace.h>
 
 #include <asm/io.h>
@@ -1392,8 +1397,77 @@ static inline void do_trace_initcall_level(const char *level)
 }
 #endif /* !TRACEPOINTS_ENABLED */
 
+static bool a9_crumbs;
+static struct rtc_device *a9_crumb_rtc;
+static unsigned long a9_crumb_seq;
+
+static int __init a9_crumbs_setup(char *str)
+{
+	a9_crumbs = true;
+	return 1;
+}
+__setup("a9_crumbs", a9_crumbs_setup);
+
+static noinline void a9_crumb(unsigned long v)
+{
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	if (!a9_crumbs || (system_state >= SYSTEM_FREEING_INITMEM && v < 900000))
+		return;
+	if (!a9_crumb_rtc && class_is_registered(&rtc_class))
+		a9_crumb_rtc = rtc_class_open("rtc0");
+	if (!a9_crumb_rtc)
+		return;
+	rtc_time64_to_tm(4102444800LL + v, &alrm.time);
+	rtc_set_alarm(a9_crumb_rtc, &alrm);
+}
+
+extern unsigned long a9_panic_ra;
+static unsigned long a9_die_pc;
+
+static int a9_die_cb(struct notifier_block *nb, unsigned long val, void *data)
+{
+	struct die_args *args = data;
+
+	if (args && args->regs && !a9_die_pc)
+		a9_die_pc = instruction_pointer(args->regs);
+	return NOTIFY_DONE;
+}
+
+static int a9_panic_cb(struct notifier_block *nb, unsigned long val, void *data)
+{
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+	struct pt_regs *ir = get_irq_regs();
+	unsigned long pc = a9_die_pc ? a9_die_pc : (ir && !user_mode(ir) ? instruction_pointer(ir) : a9_panic_ra);
+	unsigned long v = ((pc - (unsigned long)_text) >> 2) & 0x7fffff;
+
+	if (!a9_crumbs)
+		return NOTIFY_DONE;
+	if (!a9_crumb_rtc)
+		a9_crumb_rtc = rtc_class_open("rtc0");
+	if (!a9_crumb_rtc)
+		return NOTIFY_DONE;
+	if (!a9_die_pc && !(ir && !user_mode(ir)))
+		v |= 0x800000;
+	rtc_time64_to_tm(4102444800LL + 10000000 + v, &alrm.time);
+	a9_crumb_rtc->ops->set_alarm(a9_crumb_rtc->dev.parent, &alrm);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block a9_die_nb = { .notifier_call = a9_die_cb, .priority = INT_MAX };
+static struct notifier_block a9_panic_nb = { .notifier_call = a9_panic_cb, .priority = INT_MAX };
+
+static int __init a9_panic_crumb_init(void)
+{
+	register_die_notifier(&a9_die_nb);
+	atomic_notifier_chain_register(&panic_notifier_list, &a9_panic_nb);
+	return 0;
+}
+early_initcall(a9_panic_crumb_init);
+
 int __init_or_module do_one_initcall(initcall_t fn)
 {
+	a9_crumb(++a9_crumb_seq);
 	int count = preempt_count();
 	char msgbuf[64];
 	int ret;
@@ -1603,16 +1677,21 @@ static int __ref kernel_init(void *unused)
 	wait_for_completion(&kthreadd_done);
 
 	kernel_init_freeable();
+	a9_crumb(900001);
 	/* need to finish all async __init code before freeing the memory */
 	async_synchronize_full();
+	a9_crumb(900002);
 
 	system_state = SYSTEM_FREEING_INITMEM;
 	kprobe_free_init_mem();
 	ftrace_free_init_mem();
 	kgdb_free_init_mem();
 	exit_boot_config();
+	a9_crumb(900003);
 	free_initmem();
+	a9_crumb(900004);
 	mark_readonly();
+	a9_crumb(900005);
 
 	/*
 	 * Kernel mappings are now finalized - update the userspace page-table
@@ -1628,7 +1707,9 @@ static int __ref kernel_init(void *unused)
 	do_sysctl_args();
 
 	if (ramdisk_execute_command) {
+		a9_crumb(900006);
 		ret = run_init_process(ramdisk_execute_command);
+		a9_crumb(900007);
 		if (!ret)
 			return 0;
 		pr_err("Failed to execute %s (error %d)\n",
