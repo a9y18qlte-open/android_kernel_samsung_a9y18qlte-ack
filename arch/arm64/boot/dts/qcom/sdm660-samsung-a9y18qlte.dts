@@ -224,6 +224,20 @@
 &tlmm {
 	gpio-reserved-ranges = <8 4>;
 
+	i2c_s2dos_default: i2c-s2dos-default-state {
+		pins = "gpio66", "gpio70";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ts_int_default: ts-int-default-state {
+		pins = "gpio67";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	panel_default: panel-default-state {
 		reset-pins {
 			pins = "gpio53";
@@ -238,6 +252,27 @@
 			drive-strength = <2>;
 			bias-pull-down;
 		};
+	};
+};
+
+&blsp_i2c4 {
+	status = "okay";
+
+	/* Zinitix ZT7548, AVDD from S2DOS03 LDO3 */
+	touchscreen@20 {
+		compatible = "zinitix,bt532";
+		reg = <0x20>;
+		interrupts-extended = <&tlmm 67 IRQ_TYPE_LEVEL_LOW>;
+
+		pinctrl-0 = <&ts_int_default>;
+		pinctrl-names = "default";
+
+		vcca-supply = <&s2dos03_ldo3>;
+
+		zinitix,mode = <0>;
+
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2220>;
 	};
 };
 
@@ -364,6 +399,34 @@
 			regulator-enable-ramp-delay = <250>;
 			regulator-allow-set-load;
 			regulator-system-load = <14000>;
+		};
+	};
+};
+
+/ {
+	i2c-s2dos {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 66 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 70 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		pinctrl-0 = <&i2c_s2dos_default>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pmic@60 {
+			compatible = "samsung,s2dos03";
+			reg = <0x60>;
+
+			regulators {
+				s2dos03_ldo3: ldo3 {
+					/* touch AVDD; voltage left at the OTP default */
+					regulator-name = "s2dos03-ldo3";
+					regulator-min-microvolt = <600000>;
+					regulator-max-microvolt = <3775000>;
+					regulator-boot-on;
+				};
+			};
 		};
 	};
 };
