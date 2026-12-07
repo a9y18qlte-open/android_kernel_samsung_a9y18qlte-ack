@@ -202,11 +202,13 @@
 };
 
 &adsp_pil {
-	status = "disabled";
+	firmware-name = "modem/image/adsp.mdt";
+	status = "okay";
 };
 
 &cdsp_pil {
-	status = "disabled";
+	firmware-name = "ap/image/cdsp.mdt";
+	status = "okay";
 };
 
 &pon {
