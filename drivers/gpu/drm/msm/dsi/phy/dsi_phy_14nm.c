@@ -488,6 +488,25 @@ static int dsi_pll_14nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 
 	pll_db_commit_14nm(pll_14nm, &conf);
 
+	/*
+	 * The DSI host resets the PHY (and with it the PLL) before setting the
+	 * link clock rates, but pll_on stays set when the PLL had already been
+	 * prepared, so vco_prepare() would never lock it again. Re-lock here.
+	 */
+	if (pll_14nm->phy->pll_on) {
+		void __iomem *base = pll_14nm->phy->pll_base;
+		void __iomem *cmn_base = pll_14nm->phy->base;
+
+		writel(0x10, base + REG_DSI_14nm_PHY_PLL_VREF_CFG1);
+		writel(1, cmn_base + REG_DSI_14nm_PHY_CMN_PLL_CNTRL);
+		if (!pll_14nm_poll_for_ready(pll_14nm, POLL_MAX_READS,
+					     POLL_TIMEOUT_US))
+			DRM_DEV_ERROR(&pll_14nm->phy->pdev->dev,
+				      "DSI PLL re-lock after rate change failed\n");
+		else
+			DBG("DSI PLL re-locked at %lu", rate);
+	}
+
 	return 0;
 }
 
