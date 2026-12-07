@@ -201,6 +201,14 @@
 	};
 };
 
+&adsp_pil {
+	status = "disabled";
+};
+
+&cdsp_pil {
+	status = "disabled";
+};
+
 &pon {
 	qcom,warm-reset;
 	qcom,s2-warm-reset;
@@ -352,6 +360,18 @@
 	phy-names = "usb2-phy";
 
 	dr_mode = "peripheral";
+};
+
+&anoc2_smmu {
+	status = "disabled";
+};
+
+&lpass_smmu {
+	status = "disabled";
+};
+
+&cdsp_smmu {
+	status = "disabled";
 };
 
 &rpm_requests {
