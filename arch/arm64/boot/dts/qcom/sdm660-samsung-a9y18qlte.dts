@@ -472,6 +472,11 @@
 			regulator-max-microvolt = <1900000>;
 		};
 
+		vreg_l13a_1p8: l13 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
 		vreg_l19a_3p3: l19 {
 			regulator-min-microvolt = <3200000>;
 			regulator-max-microvolt = <3400000>;
@@ -483,6 +488,18 @@
 			regulator-enable-ramp-delay = <200>;
 			regulator-always-on;
 		};
+	};
+};
+
+&blsp_i2c6 {
+	status = "okay";
+
+	nfc@2b {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x2b>;
+		interrupts-extended = <&tlmm 40 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&gpio_expander 12 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 	};
 };
 
@@ -703,6 +720,14 @@
 					regulator-boot-on;
 				};
 
+				s2dos03_ldo2: ldo2 {
+					/* NFC PVDD; voltage left at the OTP default like on stock */
+					regulator-name = "s2dos03-ldo2";
+					regulator-min-microvolt = <600000>;
+					regulator-max-microvolt = <3775000>;
+					regulator-always-on;
+				};
+
 				s2dos03_ldo4: ldo4 {
 					/* vibrator motor, 2.5/2.9/3.3 V for low/mid/high on stock */
 					regulator-name = "s2dos03-ldo4";
@@ -746,6 +771,27 @@
 			compatible = "siliconmitus,sm5705-charger";
 			reg = <0x49>, <0x25>;
 			reg-names = "charger", "muic";
+		};
+	};
+};
+
+/ {
+	i2c-expander {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 52 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 51 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* KTS1620, register compatible with the PCAL6524 */
+		gpio_expander: gpio@22 {
+			compatible = "nxp,pcal6524";
+			reg = <0x22>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			reset-gpios = <&tlmm 79 GPIO_ACTIVE_LOW>;
+			vcc-supply = <&vreg_l13a_1p8>;
 		};
 	};
 };
