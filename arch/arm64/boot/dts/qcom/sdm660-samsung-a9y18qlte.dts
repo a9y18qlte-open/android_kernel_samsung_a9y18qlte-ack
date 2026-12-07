@@ -680,8 +680,22 @@
 					regulator-max-microvolt = <3775000>;
 					regulator-boot-on;
 				};
+
+				s2dos03_ldo4: ldo4 {
+					/* vibrator motor, 2.5/2.9/3.3 V for low/mid/high on stock */
+					regulator-name = "s2dos03-ldo4";
+					regulator-min-microvolt = <2500000>;
+					regulator-max-microvolt = <3300000>;
+				};
 			};
 		};
+	};
+
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&s2dos03_ldo4>;
+		min-microvolt = <2500000>;
+		max-microvolt = <3300000>;
 	};
 
 	i2c-fuel-gauge {
