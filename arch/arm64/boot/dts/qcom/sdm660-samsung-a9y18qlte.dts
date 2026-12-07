@@ -200,7 +200,7 @@
 		      <0x179d1000 0x1000>,	/* APCS common */
 		      <0x179c8000 0x4000>,	/* pwrcl CPRh */
 		      <0x179c4000 0x4000>,	/* perfcl CPRh */
-		      <0x00784130 0x8>,		/* speed bin fuse */
+		      <0x00784000 0x1000>,		/* QFPROM: speed bin and CPR fuses */
 		      <0x17912000 0x1000>,	/* pwrcl L2 SAW */
 		      <0x17812000 0x1000>;	/* perfcl L2 SAW */
 		clocks = <&gcc GCC_HMSS_RBCPR_CLK>, <&gcc HMSS_GPLL0_CLK_SRC>;
