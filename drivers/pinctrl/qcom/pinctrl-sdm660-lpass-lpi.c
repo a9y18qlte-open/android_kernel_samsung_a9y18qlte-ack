@@ -20,6 +20,9 @@ enum lpass_lpi_functions {
 	LPI_MUX_dmic1_data,
 	LPI_MUX_dmic2_clk,
 	LPI_MUX_dmic2_data,
+	LPI_MUX_i2s3_clk,
+	LPI_MUX_i2s3_data,
+	LPI_MUX_i2s3_ws,
 	LPI_MUX_mclk0,
 	LPI_MUX_pdm_tx,
 	LPI_MUX_pdm_clk,
@@ -70,6 +73,9 @@ static const char * const dmic1_clk_groups[] = { "gpio26" };
 static const char * const dmic1_data_groups[] = { "gpio27" };
 static const char * const dmic2_clk_groups[] = { "gpio28" };
 static const char * const dmic2_data_groups[] = { "gpio29" };
+static const char * const i2s3_clk_groups[] = { "gpio4" };
+static const char * const i2s3_ws_groups[] = { "gpio5" };
+static const char * const i2s3_data_groups[] = { "gpio6", "gpio7" };
 static const char * const mclk0_groups[] = { "gpio18" };
 static const char * const pdm_tx_groups[] = { "gpio20" };
 static const char * const pdm_clk_groups[] = { "gpio18" };
@@ -81,10 +87,10 @@ const struct lpi_pingroup sdm660_lpi_pinctrl_groups[] = {
 	LPI_PINGROUP_OFFSET(1, LPI_NO_SLEW, _, _, _, _, 0x1000),
 	LPI_PINGROUP_OFFSET(2, LPI_NO_SLEW, _, _, _, _, 0x2000),
 	LPI_PINGROUP_OFFSET(3, LPI_NO_SLEW, _, _, _, _, 0x2010),
-	LPI_PINGROUP_OFFSET(4, LPI_NO_SLEW, _, _, _, _, 0x3000),
-	LPI_PINGROUP_OFFSET(5, LPI_NO_SLEW, _, _, _, _, 0x3010),
-	LPI_PINGROUP_OFFSET(6, LPI_NO_SLEW, _, _, _, _, 0x4000),
-	LPI_PINGROUP_OFFSET(7, LPI_NO_SLEW, _, _, _, _, 0x4010),
+	LPI_PINGROUP_OFFSET(4, LPI_NO_SLEW, _, _, _, i2s3_clk, 0x3000),
+	LPI_PINGROUP_OFFSET(5, LPI_NO_SLEW, _, _, _, i2s3_ws, 0x3010),
+	LPI_PINGROUP_OFFSET(6, LPI_NO_SLEW, _, _, _, i2s3_data, 0x4000),
+	LPI_PINGROUP_OFFSET(7, LPI_NO_SLEW, _, _, _, i2s3_data, 0x4010),
 	LPI_PINGROUP_OFFSET(8, LPI_NO_SLEW, _, _, _, _, 0x5000),
 	LPI_PINGROUP_OFFSET(9, LPI_NO_SLEW, _, _, _, _, 0x5010),
 	LPI_PINGROUP_OFFSET(10, LPI_NO_SLEW, _, _, _, _, 0x5020),
@@ -119,6 +125,9 @@ const struct lpi_function sdm660_lpi_pinctrl_functions[] = {
 	LPI_FUNCTION(dmic1_data),
 	LPI_FUNCTION(dmic2_clk),
 	LPI_FUNCTION(dmic2_data),
+	LPI_FUNCTION(i2s3_clk),
+	LPI_FUNCTION(i2s3_data),
+	LPI_FUNCTION(i2s3_ws),
 	LPI_FUNCTION(mclk0),
 	LPI_FUNCTION(pdm_tx),
 	LPI_FUNCTION(pdm_clk),
