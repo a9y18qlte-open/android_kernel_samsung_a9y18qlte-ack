@@ -36,6 +36,8 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 		label = "gpio_keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_default>;
 
 		key-volup {
 			label = "Volume Up";
@@ -49,6 +51,16 @@
 			gpios = <&pm660l_gpios 8 GPIO_ACTIVE_LOW>;
 			linux,code = <0x2bf>;
 			debounce-interval = <15>;
+			wakeup-source;
+		};
+
+		switch-lid {
+			label = "Hall sensor";
+			gpios = <&pm660_gpios 13 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <15>;
+			linux,can-disable;
 			wakeup-source;
 		};
 	};
@@ -646,6 +658,16 @@
 		vddrf-supply = <&vreg_l6a_1p3>;
 		vddch0-supply = <&vreg_l19a_3p3>;
 		max-speed = <3200000>;
+	};
+};
+
+&pm660_gpios {
+	hall_default: hall-default-state {
+		pins = "gpio13";
+		function = "normal";
+		input-enable;
+		bias-disable;
+		power-source = <0>;
 	};
 };
 
