@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "sdm660.dtsi"
+#include "pm660.dtsi"
+#include "pm660l.dtsi"
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/input/gpio-keys.h>
+
+/ {
+	model = "Samsung Galaxy A9 (2018)";
+	compatible = "samsung,a9y18qlte", "qcom,sdm660";
+	chassis-type = "handset";
+
+	qcom,msm-id = <317 0x0>;
+	qcom,board-id = <8 6>;
+
+	aliases {
+		serial0 = &blsp1_uart2;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:115200n8";
+
+		framebuffer0: framebuffer@9d400000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0x9d400000 0 (1080 * 2220 * 4)>;
+			width = <1080>;
+			height = <2220>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio_keys";
+
+		key-volup {
+			label = "Volume Up";
+			gpios = <&pm660l_gpios 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+		};
+
+		key-bixby {
+			label = "Bixby";
+			gpios = <&pm660l_gpios 8 GPIO_ACTIVE_LOW>;
+			linux,code = <0x2bf>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	reserved-memory {
+		ss_plog@84b00000 {
+			reg = <0x0 0x84b00000 0x0 0x200000>;
+			no-map;
+		};
+
+		ramoops@84d00000 {
+			compatible = "ramoops";
+			reg = <0x0 0x84d00000 0x0 0x100000>;
+			no-map;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x40000>;
+			pmsg-size = <0x40000>;
+		};
+
+		sec_debug@84e00000 {
+			reg = <0x0 0x84e00000 0x0 0x800000>;
+			no-map;
+		};
+
+		modem_shared@96400000 {
+			reg = <0x0 0x96400000 0x0 0x6000000>;
+			no-map;
+		};
+
+		splash@9d400000 {
+			reg = <0x0 0x9d400000 0x0 0x23ff000>;
+			no-map;
+		};
+
+		dfps_data@9f7ff000 {
+			reg = <0x0 0x9f7ff000 0x0 0x1000>;
+			no-map;
+		};
+
+		tima@9f800000 {
+			reg = <0x0 0x9f800000 0x0 0x200000>;
+			no-map;
+		};
+
+		kaslr@9fa00000 {
+			reg = <0x0 0x9fa00000 0x0 0x100000>;
+		};
+	};
+};
+
+/delete-node/ &adsp_region;
+/delete-node/ &mba_region;
+/delete-node/ &cdsp_region;
+/delete-node/ &venus_region;
+
+/ {
+	reserved-memory {
+
+		adsp_region: adsp@92a00000 {
+			reg = <0x0 0x92a00000 0x0 0x2700000>;
+			no-map;
+		};
+
+		mba_region: mba@95100000 {
+			reg = <0x0 0x95100000 0x0 0x200000>;
+			no-map;
+		};
+
+		cdsp_region: cdsp@95300000 {
+			reg = <0x0 0x95300000 0x0 0x600000>;
+			no-map;
+		};
+
+		venus_region: venus@95900000 {
+			reg = <0x0 0x95900000 0x0 0x500000>;
+			no-map;
+		};
+	};
+};
+
+&blsp1_uart2 {
+	status = "okay";
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	status = "okay";
+
+	linux,code = <KEY_VOLUMEDOWN>;
+};
+
+&qusb2phy0 {
+	status = "okay";
+};
+
+&tlmm {
+	gpio-reserved-ranges = <8 4>;
+};
+
+&usb3 {
+	qcom,select-utmi-as-pipe-clk;
+
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	maximum-speed = "high-speed";
+	phys = <&qusb2phy0>;
+	phy-names = "usb2-phy";
+
+	dr_mode = "peripheral";
+};
