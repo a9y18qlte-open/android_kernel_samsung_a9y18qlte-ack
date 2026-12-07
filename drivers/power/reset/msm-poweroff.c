@@ -8,15 +8,19 @@
 #include <linux/kernel.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/reboot.h>
 #include <linux/pm.h>
 
 static void __iomem *msm_ps_hold;
+static bool msm_scm_deassert;
 
 static int do_msm_poweroff(struct sys_off_data *data)
 {
+	if (msm_scm_deassert && qcom_scm_is_available())
+		qcom_scm_deassert_ps_hold();
 	writel(0, msm_ps_hold);
 	mdelay(10000);
 
@@ -28,6 +32,9 @@ static int msm_restart_probe(struct platform_device *pdev)
 	msm_ps_hold = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(msm_ps_hold))
 		return PTR_ERR(msm_ps_hold);
+
+	msm_scm_deassert = of_property_read_bool(pdev->dev.of_node,
+						 "qcom,scm-deassert-ps-hold");
 
 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
 				      128, do_msm_poweroff, NULL);
