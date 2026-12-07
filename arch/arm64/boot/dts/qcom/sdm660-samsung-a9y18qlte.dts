@@ -455,6 +455,11 @@
 	dr_mode = "peripheral";
 };
 
+&venus {
+	firmware-name = "ap/image/venus.mdt";
+	status = "okay";
+};
+
 &cdsp_smmu {
 	status = "disabled";
 };
