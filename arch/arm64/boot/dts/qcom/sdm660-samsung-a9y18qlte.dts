@@ -429,4 +429,18 @@
 			};
 		};
 	};
+
+	i2c-fuel-gauge {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 55 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 56 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		fuel-gauge@71 {
+			compatible = "siliconmitus,sm5705-fuel-gauge";
+			reg = <0x71>;
+		};
+	};
 };
