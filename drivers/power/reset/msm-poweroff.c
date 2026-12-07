@@ -37,7 +37,9 @@ static int msm_restart_probe(struct platform_device *pdev)
 						 "qcom,scm-deassert-ps-hold");
 
 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
-				      128, do_msm_poweroff, NULL);
+				      of_property_read_bool(pdev->dev.of_node,
+							    "qcom,prefer-over-psci") ? 160 : 128,
+				      do_msm_poweroff, NULL);
 
 	devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF,
 				      SYS_OFF_PRIO_DEFAULT, do_msm_poweroff,
