@@ -695,7 +695,8 @@
 
 		charger@49 {
 			compatible = "siliconmitus,sm5705-charger";
-			reg = <0x49>;
+			reg = <0x49>, <0x25>;
+			reg-names = "charger", "muic";
 		};
 	};
 };
