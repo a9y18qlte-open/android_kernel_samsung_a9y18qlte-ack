@@ -782,6 +782,7 @@ config DRM_PANEL_SAMSUNG_S6E3FA7_AMS628RF01
 	depends on OF
 	depends on DRM_MIPI_DSI
 	depends on REGULATOR
+	depends on BACKLIGHT_CLASS_DEVICE
 	help
 	  Say Y here if you want to enable support for the Samsung AMS628RF01
 	  1080x2220 command mode AMOLED panel (S6E3FA7 DDI) found in the
