@@ -486,4 +486,18 @@
 			reg = <0x71>;
 		};
 	};
+
+	i2c-if-pmic {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 72 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 73 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		charger@49 {
+			compatible = "siliconmitus,sm5705-charger";
+			reg = <0x49>;
+		};
+	};
 };
