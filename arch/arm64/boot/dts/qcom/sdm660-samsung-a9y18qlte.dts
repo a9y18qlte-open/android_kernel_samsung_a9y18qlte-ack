@@ -460,6 +460,12 @@
 	status = "okay";
 };
 
+&sdhc_2 {
+	cd-gpios = <&tlmm 54 GPIO_ACTIVE_LOW>;
+	vmmc-supply = <&tflash_en_reg>;
+	vqmmc-supply = <&vreg_l2b_2p95>;
+	status = "okay";
+};
 
 &rpm_requests {
 	regulators-0 {
@@ -472,9 +478,23 @@
 			regulator-allow-set-load;
 		};
 
+		vreg_l2b_2p95: l2 {
+			regulator-min-microvolt = <1648000>;
+			regulator-max-microvolt = <3100000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+		};
+
 		vreg_l4b_2p95: l4 {
 			regulator-min-microvolt = <2950000>;
 			regulator-max-microvolt = <2960000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l5b_2p95: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <3328000>;
 			regulator-enable-ramp-delay = <250>;
 			regulator-allow-set-load;
 		};
@@ -871,5 +891,15 @@
 			reset-gpios = <&tlmm 79 GPIO_ACTIVE_LOW>;
 			vcc-supply = <&vreg_l13a_1p8>;
 		};
+	};
+
+	tflash_en_reg: regulator-tflash {
+		compatible = "regulator-fixed";
+		regulator-name = "tflash-en";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+		gpio = <&gpio_expander 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_l5b_2p95>;
 	};
 };
