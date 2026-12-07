@@ -206,6 +206,11 @@
 	status = "okay";
 };
 
+&remoteproc_mss {
+	firmware-name = "modem/image/mba.mbn", "modem/image/modem.mdt";
+	status = "okay";
+};
+
 &cdsp_pil {
 	firmware-name = "ap/image/cdsp.mdt";
 	status = "okay";
