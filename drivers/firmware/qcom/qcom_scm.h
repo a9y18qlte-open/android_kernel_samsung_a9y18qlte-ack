@@ -107,6 +107,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_PIL_PAS_MSS_RESET	0x0a
 
 #define QCOM_SCM_SVC_IO			0x05
+#define QCOM_SCM_SVC_PWR		0x09
+#define QCOM_SCM_PWR_DEASSERT_PS_HOLD	0x02
 #define QCOM_SCM_IO_READ		0x01
 #define QCOM_SCM_IO_WRITE		0x02
 
