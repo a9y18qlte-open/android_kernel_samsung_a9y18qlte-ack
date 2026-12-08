@@ -72,8 +72,24 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	if (msm_context_is_vmbind(ctx))
 		return;
 
-	if (priv->gpu && ctx->vm == priv->gpu->vm)
-		return;
+	/*
+	 * Targets without per-process pagetables (a5xx) share one GPU VM
+	 * between all contexts, so a handle closing in one process must not
+	 * unmap a buffer that another process (e.g. SF vs. the allocator)
+	 * still has a handle to.  But the mapping holds a reference on the
+	 * BO, so it must be torn down when the last handle goes away or
+	 * every shared buffer leaks (pinned pages, never freed).
+	 */
+	if (priv->gpu && ctx->vm == priv->gpu->vm) {
+		unsigned int handles;
+
+		mutex_lock(&obj->dev->object_name_lock);
+		handles = obj->handle_count;
+		mutex_unlock(&obj->dev->object_name_lock);
+
+		if (handles > 1)
+			return;
+	}
 
 	/*
 	 * TODO we might need to kick this to a queue to avoid blocking
