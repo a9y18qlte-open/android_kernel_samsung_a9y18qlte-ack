@@ -746,6 +746,11 @@ struct phase_step {
 	u32 y[COMP_MAX];
 };
 
+#define SSPP_DANGER_LUT			0x60
+#define SSPP_SAFE_LUT			0x64
+#define SSPP_QOS_CTRL			0x6c
+#define SSPP_QOS_CTRL_DANGER_SAFE_EN	BIT(0)
+
 #define QSEED3_OP_MODE			0xa04
 #define QSEED3_OP_MODE_EN		BIT(0)
 #define QSEED3_OP_MODE_ALPHA_EN		BIT(10)
@@ -821,6 +826,7 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 {
 	enum mdp5_pipe pipe = hwpipe->pipe;
 	bool has_pe = hwpipe->caps & MDP_PIPE_CAP_SW_PIX_EXT;
+	const struct mdp5_cfg_hw *hw_cfg = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
 	const struct msm_format *format =
 			msm_framebuffer_format(fb);
 
@@ -871,6 +877,15 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 
 	/* not using secure mode: */
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_ADDR_SW_STATUS(pipe), 0);
+
+	if (hw_cfg->danger_lut) {
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + SSPP_DANGER_LUT,
+			   hw_cfg->danger_lut);
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + SSPP_SAFE_LUT,
+			   hw_cfg->safe_lut);
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + SSPP_QOS_CTRL,
+			   SSPP_QOS_CTRL_DANGER_SAFE_EN);
+	}
 
 	if (hwpipe->caps & MDP_PIPE_CAP_SW_PIX_EXT)
 		mdp5_write_pixel_ext(mdp5_kms, pipe, format,

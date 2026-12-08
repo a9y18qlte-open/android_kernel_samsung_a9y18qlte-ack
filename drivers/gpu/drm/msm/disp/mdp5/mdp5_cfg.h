@@ -113,6 +113,9 @@ struct mdp5_cfg_hw {
 	struct mdp5_perf_block perf;
 
 	uint32_t max_clk;
+
+	uint32_t danger_lut;
+	uint32_t safe_lut;
 };
 
 struct mdp5_cfg {

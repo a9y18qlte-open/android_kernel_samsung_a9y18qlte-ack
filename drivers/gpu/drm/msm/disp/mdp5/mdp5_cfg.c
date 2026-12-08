@@ -1388,6 +1388,8 @@ static const struct mdp5_cfg_hw sdm660_config = {
 		},
 	},
 	.max_clk = 412500000,
+	.danger_lut = 0xf,
+	.safe_lut = 0xfffc,
 };
 
 static const struct mdp5_cfg_handler cfg_handlers_v1[] = {
