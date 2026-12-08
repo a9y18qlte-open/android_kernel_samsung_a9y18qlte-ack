@@ -15,6 +15,7 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
 	struct mdp5_global_state *new_global_state, *old_global_state;
 	struct mdp5_hw_pipe_state *old_state, *new_state;
+	struct drm_plane_state *new_pstate;
 	int i, j;
 
 	new_global_state = mdp5_get_global_state(s);
@@ -27,8 +28,11 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 	old_state = &old_global_state->hwpipe;
 	new_state = &new_global_state->hwpipe;
 
+	new_pstate = drm_atomic_get_new_plane_state(s, plane);
+
 	for (i = 0; i < mdp5_kms->num_hwpipes; i++) {
 		struct mdp5_hw_pipe *cur = mdp5_kms->hwpipes[i];
+		struct drm_plane *old_plane = old_state->hwpipe_to_plane[cur->idx];
 
 		/* skip if already in-use.. check both new and old state,
 		 * since we cannot immediately re-use a pipe that is
@@ -37,9 +41,17 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 		 *  (2) hw pipe previously assigned to different CRTC
 		 *      (vblanks might not be aligned)
 		 */
-		if (new_state->hwpipe_to_plane[cur->idx] ||
-				old_state->hwpipe_to_plane[cur->idx])
+		if (new_state->hwpipe_to_plane[cur->idx])
 			continue;
+
+		if (old_plane) {
+			struct drm_plane_state *old_pstate =
+				drm_atomic_get_old_plane_state(s, old_plane);
+
+			if (mdp5_kms->smp || !old_pstate || !new_pstate ||
+			    old_pstate->crtc != new_pstate->crtc)
+				continue;
+		}
 
 		/* skip if doesn't support some required caps: */
 		if (caps & ~cur->caps)
