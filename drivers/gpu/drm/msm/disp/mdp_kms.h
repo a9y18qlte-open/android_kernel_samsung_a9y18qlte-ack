@@ -92,6 +92,7 @@ void mdp_irq_update(struct mdp_kms *mdp_kms);
 #define MDP_PIPE_CAP_DECIMATION			BIT(4)
 #define MDP_PIPE_CAP_SW_PIX_EXT			BIT(5)
 #define MDP_PIPE_CAP_CURSOR			BIT(6)
+#define MDP_PIPE_CAP_QSEED3			BIT(7)
 
 /* MDP layer mixer caps */
 #define MDP_LM_CAP_DISPLAY			BIT(0)

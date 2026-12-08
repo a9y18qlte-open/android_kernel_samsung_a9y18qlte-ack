@@ -744,6 +744,10 @@ struct phase_step {
 	u32 y[COMP_MAX];
 };
 
+#define QSEED3_OP_MODE			0xa04
+#define QSEED3_OP_MODE_ALPHA_EN		BIT(10)
+#define QSEED3_OP_MODE_8BIT		BIT(14)
+
 static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 				 struct mdp5_hw_pipe *hwpipe,
 				 struct drm_framebuffer *fb,
@@ -830,6 +834,11 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 		mdp5_write(mdp5_kms, REG_MDP5_PIPE_SCALE_CONFIG(pipe),
 			   scale_config);
 	}
+
+	if (hwpipe->caps & MDP_PIPE_CAP_QSEED3)
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + QSEED3_OP_MODE,
+			   COND(!MSM_FORMAT_IS_DX(format), QSEED3_OP_MODE_8BIT) |
+			   COND(format->alpha_enable, QSEED3_OP_MODE_ALPHA_EN));
 
 	if (hwpipe->caps & MDP_PIPE_CAP_CSC) {
 		if (MSM_FORMAT_IS_YUV(format))
