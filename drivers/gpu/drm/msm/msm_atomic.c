@@ -306,9 +306,12 @@ fallback:
 	/*
 	 * Wait for flush to complete:
 	 */
-	trace_msm_atomic_wait_flush_start(crtc_mask);
-	kms->funcs->wait_flush(kms, crtc_mask);
-	trace_msm_atomic_wait_flush_finish(crtc_mask);
+	if (!kms->funcs->defer_wait_flush ||
+	    !kms->funcs->defer_wait_flush(kms, crtc_mask)) {
+		trace_msm_atomic_wait_flush_start(crtc_mask);
+		kms->funcs->wait_flush(kms, crtc_mask);
+		trace_msm_atomic_wait_flush_finish(crtc_mask);
+	}
 
 	vblank_put(kms, crtc_mask);
 
