@@ -119,6 +119,34 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 	return 0;
 }
 
+int mdp5_pipe_drop_stale(struct drm_atomic_state *s, struct drm_plane *plane,
+			 struct mdp5_hw_pipe **hwpipe,
+			 struct mdp5_hw_pipe **r_hwpipe)
+{
+	struct mdp5_global_state *state;
+	struct drm_plane **map;
+
+	if (!*hwpipe && !*r_hwpipe)
+		return 0;
+
+	state = mdp5_get_global_state(s);
+	if (IS_ERR(state))
+		return PTR_ERR(state);
+
+	map = state->hwpipe.hwpipe_to_plane;
+	if (*hwpipe && map[(*hwpipe)->idx] != plane) {
+		DBG("%s: dropping stale hwpipe %s", plane->name, (*hwpipe)->name);
+		*hwpipe = NULL;
+	}
+	if (*r_hwpipe && map[(*r_hwpipe)->idx] != plane) {
+		DBG("%s: dropping stale right hwpipe %s", plane->name,
+		    (*r_hwpipe)->name);
+		*r_hwpipe = NULL;
+	}
+
+	return 0;
+}
+
 int mdp5_pipe_release(struct drm_atomic_state *s, struct mdp5_hw_pipe *hwpipe)
 {
 	struct msm_drm_private *priv = s->dev->dev_private;
