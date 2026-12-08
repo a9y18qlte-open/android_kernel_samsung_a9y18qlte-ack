@@ -257,7 +257,7 @@ static inline uint32_t intf2vblank(struct mdp5_hw_mixer *mixer,
 
 static inline uint32_t lm2ppdone(struct mdp5_hw_mixer *mixer)
 {
-	return MDP5_IRQ_PING_PONG_0_DONE << mixer->pp;
+	return MDP5_IRQ_PING_PONG_0_WR_PTR << mixer->pp;
 }
 
 void mdp5_set_irqmask(struct mdp_kms *mdp_kms, uint32_t irqmask,
