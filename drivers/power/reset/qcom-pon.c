@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
@@ -40,7 +41,7 @@ struct qcom_pon {
 static int qcom_pon_restart_prio = SYS_OFF_PRIO_HIGH;
 static bool restart_to_recovery;
 module_param(restart_to_recovery, bool, 0644);
-MODULE_PARM_DESC(restart_to_recovery, "Boot recovery after every restart, including panics");
+MODULE_PARM_DESC(restart_to_recovery, "Boot recovery when restarting from a panic");
 
 static int qcom_pon_restart(struct sys_off_data *data)
 {
@@ -54,6 +55,9 @@ static int qcom_pon_restart(struct sys_off_data *data)
 			   PON_PS_HOLD_TYPE_MASK, PON_PS_HOLD_TYPE_WARM_RESET);
 	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL2,
 			   PON_PS_HOLD_RESET_EN, PON_PS_HOLD_RESET_EN);
+
+	if (!panic_in_progress())
+		return NOTIFY_DONE;
 
 	if (restart_to_recovery && pon->recovery_magic && pon->reason_shift)
 		regmap_update_bits(pon->regmap, base + PON_SOFT_RB_SPARE,
