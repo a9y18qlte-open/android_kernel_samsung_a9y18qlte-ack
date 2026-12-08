@@ -526,6 +526,10 @@ static int mdp5_kms_init(struct drm_device *dev)
 
 	mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
 
+	mdp5_kms->ubwc = qcom_ubwc_config_get_data();
+	if (IS_ERR(mdp5_kms->ubwc))
+		mdp5_kms->ubwc = NULL;
+
 	pdev = mdp5_kms->pdev;
 
 	ret = mdp_kms_init(&mdp5_kms->base, &kms_funcs);

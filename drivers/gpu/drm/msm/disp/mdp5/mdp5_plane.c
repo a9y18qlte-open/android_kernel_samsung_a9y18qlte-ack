@@ -123,6 +123,38 @@ static void mdp5_plane_destroy_state(struct drm_plane *plane,
 	kfree(pstate);
 }
 
+static const uint64_t supported_format_modifiers[] = {
+	DRM_FORMAT_MOD_QCOM_COMPRESSED,
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID
+};
+
+static bool mdp5_plane_format_mod_supported(struct drm_plane *plane,
+		uint32_t format, uint64_t modifier)
+{
+	struct mdp5_kms *mdp5_kms = get_kms(plane);
+
+	if (modifier == DRM_FORMAT_MOD_LINEAR)
+		return true;
+
+	if (modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED ||
+	    plane->type == DRM_PLANE_TYPE_CURSOR ||
+	    !mdp5_kms->ubwc || !mdp5_kms->ubwc->ubwc_enc_version)
+		return false;
+
+	switch (format) {
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_BGR565:
+	case DRM_FORMAT_NV12:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static const struct drm_plane_funcs mdp5_plane_funcs = {
 		.update_plane = drm_atomic_helper_update_plane,
 		.disable_plane = drm_atomic_helper_disable_plane,
@@ -130,6 +162,7 @@ static const struct drm_plane_funcs mdp5_plane_funcs = {
 		.atomic_duplicate_state = mdp5_plane_duplicate_state,
 		.atomic_destroy_state = mdp5_plane_destroy_state,
 		.atomic_print_state = mdp5_plane_atomic_print_state,
+		.format_mod_supported = mdp5_plane_format_mod_supported,
 };
 
 static int mdp5_plane_prepare_fb(struct drm_plane *plane,
@@ -470,6 +503,54 @@ static void set_scanout_locked(struct mdp5_kms *mdp5_kms,
 			       enum mdp5_pipe pipe,
 			       struct drm_framebuffer *fb)
 {
+	const struct msm_format *format = msm_framebuffer_format(fb);
+
+	if (MSM_FORMAT_IS_UBWC(format)) {
+		u32 base = msm_framebuffer_iova(fb, 0);
+
+		if (MSM_FORMAT_IS_YUV(format)) {
+			u32 y_stride = ALIGN(fb->width, 128);
+			u32 y_scanlines = ALIGN(fb->height, 32);
+			u32 y_size = ALIGN(y_stride * y_scanlines, 4096);
+			u32 y_meta_stride = ALIGN(DIV_ROUND_UP(fb->width, 32), 64);
+			u32 y_meta_scanlines = ALIGN(DIV_ROUND_UP(fb->height, 8), 16);
+			u32 y_meta_size = ALIGN(y_meta_stride * y_meta_scanlines, 4096);
+			u32 uv_stride = ALIGN(fb->width, 128);
+			u32 uv_meta_stride = ALIGN(DIV_ROUND_UP(fb->width >> 1, 16), 64);
+			u32 uv_meta_scanlines = ALIGN(DIV_ROUND_UP(fb->height >> 1, 8), 16);
+			u32 uv_meta_size = ALIGN(uv_meta_stride * uv_meta_scanlines, 4096);
+
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_STRIDE_A(pipe),
+					MDP5_PIPE_SRC_STRIDE_A_P0(y_stride) |
+					MDP5_PIPE_SRC_STRIDE_A_P1(uv_stride));
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_STRIDE_B(pipe),
+					MDP5_PIPE_SRC_STRIDE_B_P2(y_meta_stride) |
+					MDP5_PIPE_SRC_STRIDE_B_P3(uv_meta_stride));
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC2_ADDR(pipe), base);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC0_ADDR(pipe),
+					base + y_meta_size);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC3_ADDR(pipe),
+					base + y_meta_size + y_size);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC1_ADDR(pipe),
+					base + y_meta_size + y_size + uv_meta_size);
+		} else {
+			u32 meta_stride = ALIGN(DIV_ROUND_UP(fb->width, 16), 64);
+			u32 meta_scanlines = ALIGN(DIV_ROUND_UP(fb->height, 4), 16);
+			u32 meta_size = ALIGN(meta_stride * meta_scanlines, 4096);
+
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_STRIDE_A(pipe),
+					MDP5_PIPE_SRC_STRIDE_A_P0(fb->pitches[0]));
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_STRIDE_B(pipe),
+					MDP5_PIPE_SRC_STRIDE_B_P2(meta_stride));
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC2_ADDR(pipe), base);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC0_ADDR(pipe),
+					base + meta_size);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC1_ADDR(pipe), 0);
+			mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC3_ADDR(pipe), 0);
+		}
+		return;
+	}
+
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_STRIDE_A(pipe),
 			MDP5_PIPE_SRC_STRIDE_A_P0(fb->pitches[0]) |
 			MDP5_PIPE_SRC_STRIDE_A_P1(fb->pitches[1]));
@@ -861,7 +942,8 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 			COND(format->flags & MSM_FORMAT_FLAG_UNPACK_TIGHT,
 			     MDP5_PIPE_SRC_FORMAT_UNPACK_TIGHT) |
 			MDP5_PIPE_SRC_FORMAT_FETCH_TYPE(format->fetch_type) |
-			MDP5_PIPE_SRC_FORMAT_CHROMA_SAMP(format->chroma_sample));
+			MDP5_PIPE_SRC_FORMAT_CHROMA_SAMP(format->chroma_sample) |
+			((format->fetch_mode & 3) << 30));
 
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_UNPACK(pipe),
 			MDP5_PIPE_SRC_UNPACK_ELEM0(format->element[0]) |
@@ -873,7 +955,18 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 			(hflip ? MDP5_PIPE_SRC_OP_MODE_FLIP_LR : 0) |
 			(vflip ? MDP5_PIPE_SRC_OP_MODE_FLIP_UD : 0) |
 			COND(has_pe, MDP5_PIPE_SRC_OP_MODE_SW_PIX_EXT_OVERRIDE) |
+			COND(MSM_FORMAT_IS_UBWC(format), MDP5_PIPE_SRC_OP_MODE_BWC_EN) |
 			MDP5_PIPE_SRC_OP_MODE_BWC(BWC_LOSSLESS));
+
+	if (format->fetch_mode != MDP_FETCH_LINEAR && mdp5_kms->ubwc) {
+		u32 hbb = mdp5_kms->ubwc->highest_bank_bit - 13;
+
+		mdp5_write(mdp5_kms, REG_MDP5_PIPE_FETCH_CONFIG(pipe),
+			   0x00000087 | (hbb << 18));
+	}
+
+	if (MSM_FORMAT_IS_UBWC(format))
+		mdp5_write(mdp5_kms, hwpipe->reg_offset + 0x138, BIT(31));
 
 	/* not using secure mode: */
 	mdp5_write(mdp5_kms, REG_MDP5_PIPE_SRC_ADDR_SW_STATUS(pipe), 0);
@@ -1113,7 +1206,8 @@ struct drm_plane *mdp5_plane_init(struct drm_device *dev,
 	mdp5_plane = drmm_universal_plane_alloc(dev, struct mdp5_plane, base,
 						0xff, &mdp5_plane_funcs,
 						mdp5_plane_formats, ARRAY_SIZE(mdp5_plane_formats),
-						NULL, type, NULL);
+						type == DRM_PLANE_TYPE_CURSOR ? NULL : supported_format_modifiers,
+						type, NULL);
 	if (IS_ERR(mdp5_plane))
 		return ERR_CAST(mdp5_plane);
 
