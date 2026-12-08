@@ -52,6 +52,7 @@ struct mdp5_crtc {
 	struct completion pp_completion;
 
 	bool lm_cursor_enabled;
+	bool event_vblank_ref;
 
 	struct {
 		/* protect REG_MDP5_LM_CURSOR* registers and cursor scanout_bo*/
@@ -151,6 +152,10 @@ static void complete_flip(struct drm_crtc *crtc, struct drm_file *file)
 		mdp5_crtc->event = NULL;
 		DBG("%s: send event: %p", crtc->name, event);
 		drm_crtc_send_vblank_event(crtc, event);
+		if (mdp5_crtc->event_vblank_ref) {
+			mdp5_crtc->event_vblank_ref = false;
+			drm_crtc_vblank_put(crtc);
+		}
 	}
 	spin_unlock_irqrestore(&dev->event_lock, flags);
 
@@ -435,6 +440,9 @@ static bool mdp5_crtc_get_scanout_position(struct drm_crtc *crtc,
 		DRM_ERROR("no encoder found for crtc %d\n", pipe);
 		return false;
 	}
+
+	if (to_mdp5_crtc_state(crtc->state)->cmd_mode)
+		return false;
 
 	vsw = mode->crtc_vsync_end - mode->crtc_vsync_start;
 	vbp = mode->crtc_vtotal - mode->crtc_vsync_end;
@@ -807,6 +815,8 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_lock_irqsave(&dev->event_lock, flags);
 	mdp5_crtc->event = crtc->state->event;
 	crtc->state->event = NULL;
+	mdp5_crtc->event_vblank_ref = mdp5_crtc->event &&
+				      !drm_crtc_vblank_get(crtc);
 	spin_unlock_irqrestore(&dev->event_lock, flags);
 
 	/*
