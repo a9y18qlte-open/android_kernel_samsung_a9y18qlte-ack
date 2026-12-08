@@ -903,3 +903,12 @@
 		vin-supply = <&vreg_l5b_2p95>;
 	};
 };
+
+/*
+ * No nvmem/UEFI cell exists to store an RTC offset, so write the time
+ * straight into the PMIC counter. Otherwise set_time is dropped and the
+ * clock restarts from ~0 after a hard reboot.
+ */
+&pm660_rtc {
+	allow-set-time;
+};
