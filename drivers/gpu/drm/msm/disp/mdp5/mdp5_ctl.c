@@ -549,6 +549,11 @@ u32 mdp5_ctl_commit(struct mdp5_ctl *ctl,
 		ctl->pending_ctl_trigger = 0;
 	}
 
+	if (pipeline->intf->type == INTF_DSI &&
+	    pipeline->intf->mode == MDP5_INTF_DSI_MODE_COMMAND)
+		flush_mask &= ~(MDP5_CTL_FLUSH_TIMING_0 | MDP5_CTL_FLUSH_TIMING_1 |
+				MDP5_CTL_FLUSH_TIMING_2 | MDP5_CTL_FLUSH_TIMING_3);
+
 	flush_mask |= fix_sw_flush(ctl, pipeline, flush_mask);
 
 	flush_mask &= ctl_mgr->flush_hw_mask;
