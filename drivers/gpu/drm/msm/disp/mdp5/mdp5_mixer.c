@@ -94,11 +94,7 @@ int mdp5_mixer_assign(struct drm_atomic_state *s, struct drm_crtc *crtc,
 		 * so easily. For now, ignore the possibility of requiring
 		 * a full modeset.
 		 */
-		if (cur->caps & MDP_LM_CAP_PAIR) {
-			*mixer = cur;
-			break;
-		}
-		if (!(*mixer))
+		if (!(*mixer) || cur->caps & MDP_LM_CAP_PAIR)
 			*mixer = cur;
 	}
 
