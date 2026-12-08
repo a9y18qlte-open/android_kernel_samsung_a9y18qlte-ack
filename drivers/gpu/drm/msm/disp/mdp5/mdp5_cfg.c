@@ -1317,6 +1317,7 @@ static const struct mdp5_cfg_hw sdm660_config = {
 		.caps = MDP_PIPE_CAP_HFLIP	|
 			MDP_PIPE_CAP_VFLIP	|
 			MDP_PIPE_CAP_SW_PIX_EXT	|
+			MDP_PIPE_CAP_SCALE	|
 			MDP_PIPE_CAP_QSEED3	|
 			0,
 	},

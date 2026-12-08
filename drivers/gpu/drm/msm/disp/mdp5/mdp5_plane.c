@@ -205,6 +205,8 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 
 	min_scale = FRAC_16_16(1, 8);
 	max_scale = FRAC_16_16(8, 1);
+	if (config->hw->pipe_vig.caps & MDP_PIPE_CAP_QSEED3)
+		max_scale = FRAC_16_16(4, 1);
 
 	ret = drm_atomic_helper_check_plane_state(state, crtc_state,
 						  min_scale, max_scale,
@@ -745,8 +747,64 @@ struct phase_step {
 };
 
 #define QSEED3_OP_MODE			0xa04
+#define QSEED3_OP_MODE_EN		BIT(0)
 #define QSEED3_OP_MODE_ALPHA_EN		BIT(10)
 #define QSEED3_OP_MODE_8BIT		BIT(14)
+#define QSEED3_OP_MODE_Y_FILTER_BIL	(3 << 16)
+#define QSEED3_OP_MODE_ALPHA_FILTER_BIL	BIT(29)
+#define QSEED3_OP_MODE_BLEND		BIT(31)
+#define QSEED3_PHASE_INIT		0xa0c
+#define QSEED3_PHASE_STEP_Y_H		0xa10
+#define QSEED3_PHASE_STEP_Y_V		0xa14
+#define QSEED3_PHASE_STEP_UV_H		0xa18
+#define QSEED3_PHASE_STEP_UV_V		0xa1c
+#define QSEED3_PRELOAD			0xa20
+#define QSEED3_SRC_SIZE_Y_RGB_A		0xa40
+#define QSEED3_SRC_SIZE_UV		0xa44
+#define QSEED3_DST_SIZE			0xa48
+#define QSEED3_PHASE_INIT_Y_H		0xa90
+#define QSEED3_PRELOAD_DEFAULT		(0x4 | (0x3 << 8) | (0x4 << 16) | (0x3 << 24))
+
+static void mdp5_qseed3_setup(struct mdp5_kms *mdp5_kms,
+			      struct mdp5_hw_pipe *hwpipe,
+			      const struct msm_format *format,
+			      struct phase_step *step,
+			      u32 src_w, u32 src_h, u32 dst_w, u32 dst_h)
+{
+	u32 base = hwpipe->reg_offset;
+	u32 op_mode = COND(!MSM_FORMAT_IS_DX(format), QSEED3_OP_MODE_8BIT);
+	u32 size = (src_w & 0x1ffff) | ((src_h & 0x1ffff) << 16);
+	int i;
+
+	if (format->alpha_enable)
+		op_mode |= QSEED3_OP_MODE_ALPHA_EN;
+
+	if (src_w != dst_w || src_h != dst_h) {
+		op_mode |= QSEED3_OP_MODE_EN | QSEED3_OP_MODE_Y_FILTER_BIL |
+			   QSEED3_OP_MODE_BLEND;
+		if (format->alpha_enable)
+			op_mode |= QSEED3_OP_MODE_ALPHA_FILTER_BIL;
+
+		mdp5_write(mdp5_kms, base + QSEED3_PHASE_INIT, 0);
+		for (i = 0; i < 4; i++)
+			mdp5_write(mdp5_kms, base + QSEED3_PHASE_INIT_Y_H + 4 * i, 0);
+		mdp5_write(mdp5_kms, base + QSEED3_PHASE_STEP_Y_H,
+			   step->x[COMP_0] & 0xffffff);
+		mdp5_write(mdp5_kms, base + QSEED3_PHASE_STEP_Y_V,
+			   step->y[COMP_0] & 0xffffff);
+		mdp5_write(mdp5_kms, base + QSEED3_PHASE_STEP_UV_H,
+			   step->x[COMP_1_2] & 0xffffff);
+		mdp5_write(mdp5_kms, base + QSEED3_PHASE_STEP_UV_V,
+			   step->y[COMP_1_2] & 0xffffff);
+		mdp5_write(mdp5_kms, base + QSEED3_PRELOAD, QSEED3_PRELOAD_DEFAULT);
+		mdp5_write(mdp5_kms, base + QSEED3_SRC_SIZE_Y_RGB_A, size);
+		mdp5_write(mdp5_kms, base + QSEED3_SRC_SIZE_UV, size);
+		mdp5_write(mdp5_kms, base + QSEED3_DST_SIZE,
+			   (dst_w & 0x1ffff) | ((dst_h & 0x1ffff) << 16));
+	}
+
+	mdp5_write(mdp5_kms, base + QSEED3_OP_MODE, op_mode);
+}
 
 static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 				 struct mdp5_hw_pipe *hwpipe,
@@ -819,7 +877,8 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 				src_w, pe->left, pe->right,
 				src_h, pe->top, pe->bottom);
 
-	if (hwpipe->caps & MDP_PIPE_CAP_SCALE) {
+	if ((hwpipe->caps & MDP_PIPE_CAP_SCALE) &&
+	    !(hwpipe->caps & MDP_PIPE_CAP_QSEED3)) {
 		mdp5_write(mdp5_kms, REG_MDP5_PIPE_SCALE_PHASE_STEP_X(pipe),
 				step->x[COMP_0]);
 		mdp5_write(mdp5_kms, REG_MDP5_PIPE_SCALE_PHASE_STEP_Y(pipe),
@@ -836,9 +895,8 @@ static void mdp5_hwpipe_mode_set(struct mdp5_kms *mdp5_kms,
 	}
 
 	if (hwpipe->caps & MDP_PIPE_CAP_QSEED3)
-		mdp5_write(mdp5_kms, hwpipe->reg_offset + QSEED3_OP_MODE,
-			   COND(!MSM_FORMAT_IS_DX(format), QSEED3_OP_MODE_8BIT) |
-			   COND(format->alpha_enable, QSEED3_OP_MODE_ALPHA_EN));
+		mdp5_qseed3_setup(mdp5_kms, hwpipe, format, step,
+				  src_w, src_h, crtc_w, crtc_h);
 
 	if (hwpipe->caps & MDP_PIPE_CAP_CSC) {
 		if (MSM_FORMAT_IS_YUV(format))
@@ -927,7 +985,8 @@ static int mdp5_plane_mode_set(struct drm_plane *plane,
 	if (ret)
 		return ret;
 
-	if (hwpipe->caps & MDP_PIPE_CAP_SW_PIX_EXT) {
+	if ((hwpipe->caps & MDP_PIPE_CAP_SW_PIX_EXT) &&
+	    !(hwpipe->caps & MDP_PIPE_CAP_QSEED3)) {
 		calc_pixel_ext(format, src_w, crtc_w, step.x,
 			       pe.left, pe.right, true);
 		calc_pixel_ext(format, src_h, crtc_h, step.y,
