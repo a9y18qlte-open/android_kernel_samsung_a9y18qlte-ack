@@ -90,6 +90,13 @@ struct msm_kms_funcs {
 	 */
 	void (*wait_flush)(struct msm_kms *kms, unsigned crtc_mask);
 
+	/*
+	 * Optional, return true if the wait for the flush can be left to the
+	 * ->wait_flush() at the start of the next commit, so that hw_done is
+	 * signalled as soon as the update is flushed.
+	 */
+	bool (*defer_wait_flush)(struct msm_kms *kms, unsigned crtc_mask);
+
 	/**
 	 * Clean up after commit is completed.  This is called after
 	 * ->wait_flush(), to give the backend a chance to do any
