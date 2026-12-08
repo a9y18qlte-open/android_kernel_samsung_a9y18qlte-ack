@@ -7,7 +7,9 @@
  * Author: Hyunhee Kim <hyunhee.kim@samsung.com>
  */
 
+#include <linux/device.h>
 #include <linux/input.h>
+#include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_data/regulator-haptic.h>
@@ -32,7 +34,14 @@ struct regulator_haptic {
 	unsigned int max_volt;
 	unsigned int min_volt;
 	unsigned int magnitude;
+
+	/* timed_output compatible sysfs interface for the Samsung vibrator HAL */
+	struct device *timed_dev;
+	struct delayed_work stop_work;
+	unsigned int intensity;		/* 1000..10000 */
 };
+
+#define HAPTIC_INTENSITY_MAX	10000
 
 static int regulator_haptic_toggle(struct regulator_haptic *haptic, bool on)
 {
@@ -110,6 +119,121 @@ static void regulator_haptic_close(struct input_dev *input)
 
 	cancel_work_sync(&haptic->work);
 	regulator_haptic_set_voltage(haptic, 0);
+}
+
+static void regulator_haptic_stop_work(struct work_struct *work)
+{
+	struct regulator_haptic *haptic = container_of(to_delayed_work(work),
+					struct regulator_haptic, stop_work);
+
+	WRITE_ONCE(haptic->magnitude, 0);
+	schedule_work(&haptic->work);
+}
+
+static ssize_t enable_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct regulator_haptic *haptic = dev_get_drvdata(dev);
+	unsigned long left = 0;
+
+	if (delayed_work_pending(&haptic->stop_work))
+		left = jiffies_to_msecs(haptic->stop_work.timer.expires - jiffies);
+
+	return sysfs_emit(buf, "%lu\n", left);
+}
+
+static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct regulator_haptic *haptic = dev_get_drvdata(dev);
+	unsigned int ms;
+	int error;
+
+	error = kstrtouint(buf, 0, &ms);
+	if (error)
+		return error;
+
+	cancel_delayed_work_sync(&haptic->stop_work);
+
+	if (!ms) {
+		WRITE_ONCE(haptic->magnitude, 0);
+	} else {
+		WRITE_ONCE(haptic->magnitude,
+			   (u64)READ_ONCE(haptic->intensity) * 0xffff /
+			   HAPTIC_INTENSITY_MAX);
+		schedule_delayed_work(&haptic->stop_work, msecs_to_jiffies(ms));
+	}
+	schedule_work(&haptic->work);
+
+	return count;
+}
+static DEVICE_ATTR_RW(enable);
+
+static ssize_t intensity_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct regulator_haptic *haptic = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", haptic->intensity);
+}
+
+static ssize_t intensity_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct regulator_haptic *haptic = dev_get_drvdata(dev);
+	unsigned int val;
+	int error;
+
+	error = kstrtouint(buf, 0, &val);
+	if (error)
+		return error;
+
+	WRITE_ONCE(haptic->intensity, clamp(val, 1000U, (unsigned int)HAPTIC_INTENSITY_MAX));
+
+	return count;
+}
+static DEVICE_ATTR_RW(intensity);
+
+static struct attribute *regulator_haptic_timed_attrs[] = {
+	&dev_attr_enable.attr,
+	&dev_attr_intensity.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(regulator_haptic_timed);
+
+static const struct class regulator_haptic_timed_class = {
+	.name = "timed_output",
+	.dev_groups = regulator_haptic_timed_groups,
+};
+
+static int regulator_haptic_timed_register(struct regulator_haptic *haptic)
+{
+	static bool class_registered;
+	int error;
+
+	if (!class_registered) {
+		error = class_register(&regulator_haptic_timed_class);
+		if (error && error != -EEXIST)
+			return error;
+		class_registered = true;
+	}
+
+	INIT_DELAYED_WORK(&haptic->stop_work, regulator_haptic_stop_work);
+	haptic->intensity = HAPTIC_INTENSITY_MAX;
+
+	/*
+	 * No parent: the node must live at /sys/devices/virtual/timed_output/
+	 * vibrator like on the stock kernel, which sepolicy already labels.
+	 */
+	haptic->timed_dev = device_create(&regulator_haptic_timed_class, NULL,
+					  0, haptic, "vibrator");
+	return PTR_ERR_OR_ZERO(haptic->timed_dev);
+}
+
+static void regulator_haptic_timed_unregister(struct regulator_haptic *haptic)
+{
+	cancel_delayed_work_sync(&haptic->stop_work);
+	device_destroy(&regulator_haptic_timed_class, 0);
 }
 
 static int __maybe_unused
@@ -197,7 +321,19 @@ static int regulator_haptic_probe(struct platform_device *pdev)
 		return error;
 	}
 
+	error = regulator_haptic_timed_register(haptic);
+	if (error)
+		dev_warn(&pdev->dev, "timed_output interface unavailable: %d\n", error);
+
 	return 0;
+}
+
+static void regulator_haptic_remove(struct platform_device *pdev)
+{
+	struct regulator_haptic *haptic = platform_get_drvdata(pdev);
+
+	if (!IS_ERR_OR_NULL(haptic->timed_dev))
+		regulator_haptic_timed_unregister(haptic);
 }
 
 static int regulator_haptic_suspend(struct device *dev)
@@ -243,6 +379,7 @@ MODULE_DEVICE_TABLE(of, regulator_haptic_dt_match);
 
 static struct platform_driver regulator_haptic_driver = {
 	.probe		= regulator_haptic_probe,
+	.remove		= regulator_haptic_remove,
 	.driver		= {
 		.name		= "regulator-haptic",
 		.of_match_table = regulator_haptic_dt_match,
