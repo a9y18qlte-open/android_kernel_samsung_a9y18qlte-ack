@@ -8,7 +8,7 @@
 #define __MDP5_PIPE_H__
 
 /* TODO: Add SSPP_MAX in mdp5.xml.h */
-#define SSPP_MAX	(SSPP_CURSOR1 + 1)
+#define SSPP_MAX	(SSPP_DMA3 + 1)
 
 /* represents a hw pipe, which is dynamically assigned to a plane */
 struct mdp5_hw_pipe {

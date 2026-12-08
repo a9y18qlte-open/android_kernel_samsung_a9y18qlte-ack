@@ -628,7 +628,7 @@ static int hwpipe_init(struct mdp5_kms *mdp5_kms)
 			SSPP_VIG0, SSPP_VIG1, SSPP_VIG2, SSPP_VIG3,
 	};
 	static const enum mdp5_pipe dma_planes[] = {
-			SSPP_DMA0, SSPP_DMA1,
+			SSPP_DMA0, SSPP_DMA1, SSPP_DMA2, SSPP_DMA3,
 	};
 	static const enum mdp5_pipe cursor_planes[] = {
 			SSPP_CURSOR0, SSPP_CURSOR1,

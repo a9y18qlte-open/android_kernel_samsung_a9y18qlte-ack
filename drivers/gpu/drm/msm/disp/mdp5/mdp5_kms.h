@@ -203,6 +203,7 @@ static inline const char *pipe2name(enum mdp5_pipe pipe)
 		NAME(DMA0), NAME(DMA1),
 		NAME(VIG3), NAME(RGB3),
 		NAME(CURSOR0), NAME(CURSOR1),
+		NAME(DMA2), NAME(DMA3),
 #undef NAME
 	};
 	return names[pipe];

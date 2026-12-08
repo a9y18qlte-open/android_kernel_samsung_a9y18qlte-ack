@@ -1309,7 +1309,7 @@ static const struct mdp5_cfg_hw sdm660_config = {
 	.ctl = {
 		.count = 5,
 		.base = { 0x01000, 0x01200, 0x01400, 0x01600, 0x01800 },
-		.flush_hw_mask = 0xf4ffffff,
+		.flush_hw_mask = 0xf5ffffff,
 	},
 	.pipe_vig = {
 		.count = 2,
@@ -1322,7 +1322,7 @@ static const struct mdp5_cfg_hw sdm660_config = {
 			0,
 	},
 	.pipe_dma = {
-		.count = 2, /* driver supports max of 2 currently */
+		.count = 3,
 		.base = { 0x24000, 0x26000, 0x28000 },
 		.caps = MDP_PIPE_CAP_HFLIP	|
 			MDP_PIPE_CAP_VFLIP	|

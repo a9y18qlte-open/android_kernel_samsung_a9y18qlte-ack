@@ -58,6 +58,9 @@ struct mdp5_ctl_manager {
 
 	/* number of CTL / Layer Mixers in this hw config: */
 	u32 nlm;
+
+	/* CTL_LAYER_EXT2 exists (only used when DMA2/DMA3 are present) */
+	bool has_ext2;
 	u32 nctl;
 
 	/* to filter out non-present bits in the current hardware config */
@@ -329,6 +332,17 @@ static u32 mdp_ctl_blend_ext_mask(enum mdp5_pipe pipe,
 	}
 }
 
+/* DMA2/DMA3 (MDP 1.7+) keep their full 4-bit stage in CTL_LAYER_EXT2 */
+static u32 mdp_ctl_blend_ext2_mask(enum mdp5_pipe pipe,
+		enum mdp_mixer_stage_id stage)
+{
+	switch (pipe) {
+	case SSPP_DMA2: return MDP5_CTL_LAYER_EXT2_REG_DMA2(stage);
+	case SSPP_DMA3: return MDP5_CTL_LAYER_EXT2_REG_DMA3(stage);
+	default:	return 0;
+	}
+}
+
 static void mdp5_ctl_reset_blend_regs(struct mdp5_ctl *ctl)
 {
 	unsigned long flags;
@@ -340,6 +354,8 @@ static void mdp5_ctl_reset_blend_regs(struct mdp5_ctl *ctl)
 	for (i = 0; i < ctl_mgr->nlm; i++) {
 		ctl_write(ctl, REG_MDP5_CTL_LAYER_REG(ctl->id, i), 0x0);
 		ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT_REG(ctl->id, i), 0x0);
+		if (ctl_mgr->has_ext2)
+			ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT2_REG(ctl->id, i), 0x0);
 	}
 
 	spin_unlock_irqrestore(&ctl->hw_lock, flags);
@@ -355,8 +371,8 @@ int mdp5_ctl_blend(struct mdp5_ctl *ctl, struct mdp5_pipeline *pipeline,
 	struct mdp5_hw_mixer *mixer = pipeline->mixer;
 	struct mdp5_hw_mixer *r_mixer = pipeline->r_mixer;
 	unsigned long flags;
-	u32 blend_cfg = 0, blend_ext_cfg = 0;
-	u32 r_blend_cfg = 0, r_blend_ext_cfg = 0;
+	u32 blend_cfg = 0, blend_ext_cfg = 0, blend_ext2_cfg = 0;
+	u32 r_blend_cfg = 0, r_blend_ext_cfg = 0, r_blend_ext2_cfg = 0;
 	int i, start_stage;
 
 	mdp5_ctl_reset_blend_regs(ctl);
@@ -377,6 +393,9 @@ int mdp5_ctl_blend(struct mdp5_ctl *ctl, struct mdp5_pipeline *pipeline,
 		blend_ext_cfg |=
 			mdp_ctl_blend_ext_mask(stage[i][PIPE_LEFT], i) |
 			mdp_ctl_blend_ext_mask(stage[i][PIPE_RIGHT], i);
+		blend_ext2_cfg |=
+			mdp_ctl_blend_ext2_mask(stage[i][PIPE_LEFT], i) |
+			mdp_ctl_blend_ext2_mask(stage[i][PIPE_RIGHT], i);
 		if (r_mixer) {
 			r_blend_cfg |=
 				mdp_ctl_blend_mask(r_stage[i][PIPE_LEFT], i) |
@@ -384,6 +403,9 @@ int mdp5_ctl_blend(struct mdp5_ctl *ctl, struct mdp5_pipeline *pipeline,
 			r_blend_ext_cfg |=
 			     mdp_ctl_blend_ext_mask(r_stage[i][PIPE_LEFT], i) |
 			     mdp_ctl_blend_ext_mask(r_stage[i][PIPE_RIGHT], i);
+			r_blend_ext2_cfg |=
+			     mdp_ctl_blend_ext2_mask(r_stage[i][PIPE_LEFT], i) |
+			     mdp_ctl_blend_ext2_mask(r_stage[i][PIPE_RIGHT], i);
 		}
 	}
 
@@ -394,11 +416,18 @@ int mdp5_ctl_blend(struct mdp5_ctl *ctl, struct mdp5_pipeline *pipeline,
 	ctl_write(ctl, REG_MDP5_CTL_LAYER_REG(ctl->id, mixer->lm), blend_cfg);
 	ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT_REG(ctl->id, mixer->lm),
 		  blend_ext_cfg);
+	if (ctl->ctlm->has_ext2)
+		ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT2_REG(ctl->id, mixer->lm),
+			  blend_ext2_cfg);
 	if (r_mixer) {
 		ctl_write(ctl, REG_MDP5_CTL_LAYER_REG(ctl->id, r_mixer->lm),
 			  r_blend_cfg);
 		ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT_REG(ctl->id, r_mixer->lm),
 			  r_blend_ext_cfg);
+		if (ctl->ctlm->has_ext2)
+			ctl_write(ctl,
+				  REG_MDP5_CTL_LAYER_EXT2_REG(ctl->id, r_mixer->lm),
+				  r_blend_ext2_cfg);
 	}
 	spin_unlock_irqrestore(&ctl->hw_lock, flags);
 
@@ -453,6 +482,8 @@ u32 mdp_ctl_flush_mask_pipe(enum mdp5_pipe pipe)
 	case SSPP_RGB3: return MDP5_CTL_FLUSH_RGB3;
 	case SSPP_CURSOR0: return MDP5_CTL_FLUSH_CURSOR_0;
 	case SSPP_CURSOR1: return MDP5_CTL_FLUSH_CURSOR_1;
+	case SSPP_DMA2: return MDP5_CTL_FLUSH_DMA2;
+	case SSPP_DMA3: return MDP5_CTL_FLUSH_DMA3;
 	default:        return 0;
 	}
 }
@@ -713,6 +744,7 @@ struct mdp5_ctl_manager *mdp5_ctlm_init(struct drm_device *dev,
 	/* initialize the CTL manager: */
 	ctl_mgr->dev = dev;
 	ctl_mgr->nlm = hw_cfg->lm.count;
+	ctl_mgr->has_ext2 = hw_cfg->pipe_dma.count > 2;
 	ctl_mgr->nctl = ctl_cfg->count;
 	ctl_mgr->flush_hw_mask = ctl_cfg->flush_hw_mask;
 	spin_lock_init(&ctl_mgr->pool_lock);
