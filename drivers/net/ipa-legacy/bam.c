@@ -36,7 +36,7 @@
  */
 
 /* Get and configure the BAM DMA channel */
-int bam_channel_init_one(struct ipa_dma *ipa_dma,
+static int bam_channel_init_one(struct ipa_dma *ipa_dma,
 			 const struct ipa_dma_endpoint_data *data, bool command)
 {
 	struct dma_slave_config bam_config;
@@ -96,7 +96,7 @@ static void bam_channel_exit_one(struct ipa_dma_channel *channel)
 }
 
 /* Get channels from BAM_DMA */
-int bam_channel_init(struct ipa_dma *ipa_dma, u32 count,
+static int bam_channel_init(struct ipa_dma *ipa_dma, u32 count,
 		const struct ipa_dma_endpoint_data *data)
 {
 	int ret = 0;
@@ -126,7 +126,7 @@ err_unwind:
 }
 
 /* Inverse of bam_channel_init() */
-void bam_channel_exit(struct ipa_dma *ipa_dma)
+static void bam_channel_exit(struct ipa_dma *ipa_dma)
 {
 	u32 channel_id = BAM_CHANNEL_COUNT_MAX - 1;
 
@@ -140,6 +140,7 @@ static void bam_exit(struct ipa_dma *ipa_dma)
 {
 	mutex_destroy(&ipa_dma->mutex);
 	bam_channel_exit(ipa_dma);
+	free_netdev(ipa_dma->dummy_dev);
 }
 
 /* Return the channel id associated with a given channel */
@@ -292,10 +293,10 @@ static void bam_channel_setup_one(struct ipa_dma *ipa_dma, u32 channel_id)
 		return;	/* Ignore uninitialized channels */
 
 	if (channel->toward_ipa) {
-		netif_napi_add_tx(&ipa_dma->dummy_dev, &channel->napi,
+		netif_napi_add_tx(ipa_dma->dummy_dev, &channel->napi,
 				  bam_channel_poll);
 	} else {
-		netif_napi_add(&ipa_dma->dummy_dev, &channel->napi,
+		netif_napi_add(ipa_dma->dummy_dev, &channel->napi,
 			       bam_channel_poll);
 	}
 	napi_enable(&channel->napi);
@@ -498,7 +499,7 @@ static void bam_trans_commit_wait(struct ipa_dma_trans *trans)
 /* Initialize the BAM DMA channels
  * Actual hw init is handled by the BAM_DMA driver
  */
-int bam_init(struct ipa_dma *ipa_dma, struct platform_device *pdev,
+static int bam_init(struct ipa_dma *ipa_dma, struct platform_device *pdev,
 		enum ipa_version version, u32 count,
 		const struct ipa_dma_endpoint_data *data)
 {
@@ -508,11 +509,15 @@ int bam_init(struct ipa_dma *ipa_dma, struct platform_device *pdev,
 	ipa_dma->dev = dev;
 	ipa_dma->version = version;
 
-	init_dummy_netdev(&ipa_dma->dummy_dev);
+	ipa_dma->dummy_dev = alloc_netdev_dummy(0);
+	if (!ipa_dma->dummy_dev)
+		return -ENOMEM;
 
 	ret = bam_channel_init(ipa_dma, count, data);
-	if (ret)
+	if (ret) {
+		free_netdev(ipa_dma->dummy_dev);
 		return ret;
+	}
 
 	mutex_init(&ipa_dma->mutex);
 

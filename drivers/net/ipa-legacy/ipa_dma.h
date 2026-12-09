@@ -21,7 +21,9 @@
 #define IPA_DMA_EVT_RING_COUNT_MAX	24
 #define IPA_CHANNEL_COUNT_MAX	MAX(GSI_CHANNEL_COUNT_MAX, \
 				    BAM_CHANNEL_COUNT_MAX)
+#ifndef MAX
 #define MAX(a, b)		((a > b) ? a : b)
+#endif
 
 /* Maximum TLV FIFO size for a channel; 64 here is arbitrary (and high) */
 #define GSI_TLV_MAX		64
@@ -186,7 +188,7 @@ struct ipa_dma {
 	struct mutex mutex;		/* protects commands, programming */
 	struct ipa_dma_channel channel[GSI_CHANNEL_COUNT_MAX];
 	struct ipa_dma_evt_ring evt_ring[IPA_DMA_EVT_RING_COUNT_MAX];
-	struct net_device dummy_dev;	/* needed for NAPI */
+	struct net_device *dummy_dev;	/* needed for NAPI */
 	struct ipa_dma_ops *ops;
 };
 

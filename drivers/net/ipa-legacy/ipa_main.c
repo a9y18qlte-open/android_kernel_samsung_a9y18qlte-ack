@@ -552,7 +552,7 @@ err_power_exit:
 	return ret;
 }
 
-static int ipa_remove(struct platform_device *pdev)
+static void ipa_remove(struct platform_device *pdev)
 {
 	struct ipa *ipa = dev_get_drvdata(&pdev->dev);
 	struct ipa_dma *ipa_dma = &ipa->ipa_dma;
@@ -571,8 +571,10 @@ static int ipa_remove(struct platform_device *pdev)
 			usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
 			ret = ipa_modem_stop(ipa);
 		}
-		if (ret)
-			return ret;
+		if (ret) {
+			dev_err(dev, "ipa_modem_stop failed during remove: %d\n", ret);
+			goto out_power_put;
+		}
 
 		ipa_teardown(ipa);
 	}
@@ -589,17 +591,11 @@ out_power_put:
 	ipa_power_exit(power);
 
 	dev_info(dev, "IPA driver removed");
-
-	return 0;
 }
 
 static void ipa_shutdown(struct platform_device *pdev)
 {
-	int ret;
-
-	ret = ipa_remove(pdev);
-	if (ret)
-		dev_err(&pdev->dev, "shutdown: remove returned %d\n", ret);
+	ipa_remove(pdev);
 }
 
 static const struct attribute_group *ipa_attribute_groups[] = {
