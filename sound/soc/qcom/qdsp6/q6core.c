@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/jiffies.h>
+#include <linux/mm.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6core.h"
 #include "q6dsp-errno.h"
@@ -22,6 +23,12 @@
 #define AVCS_GET_VERSIONS_RSP   0x00012906
 #define AVCS_CMD_GET_FWK_VERSION	0x001292c
 #define AVCS_CMDRSP_GET_FWK_VERSION	0x001292d
+#define AVCS_CMD_REGISTER_TOPOLOGIES		0x00012923
+#define AVCS_CMD_SHARED_MEM_MAP_REGIONS		0x00012924
+#define AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00012925
+#define AVCS_CMD_SHARED_MEM_UNMAP_REGIONS	0x00012926
+#define AVCS_CMD_DEREGISTER_TOPOLOGIES		0x0001292a
+#define AVCS_MEM_POOL_SHMEM8_4K			3
 
 struct avcs_svc_info {
 	uint32_t service_id;
@@ -63,6 +70,8 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	u32 mem_map_handle;
+	u32 cmd_status;
 };
 
 static struct q6core *g_core;
@@ -93,7 +102,23 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 				core->get_state_supported = false;
 			core->resp_received = true;
 			break;
+		case AVCS_CMD_SHARED_MEM_MAP_REGIONS:
+		case AVCS_CMD_SHARED_MEM_UNMAP_REGIONS:
+		case AVCS_CMD_REGISTER_TOPOLOGIES:
+		case AVCS_CMD_DEREGISTER_TOPOLOGIES:
+			core->cmd_status = result->status;
+			core->resp_received = true;
+			break;
 		}
+		break;
+	}
+	case AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS: {
+		u32 *p = data->payload;
+
+		if (data->payload_size >= sizeof(*p))
+			core->mem_map_handle = p[0];
+		core->cmd_status = 0;
+		core->resp_received = true;
 		break;
 	}
 	case AVCS_CMDRSP_GET_FWK_VERSION: {
@@ -292,6 +317,131 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6core_get_svc_api_info);
+
+struct avcs_cmd_shared_mem_map_regions {
+	struct apr_hdr hdr;
+	u16 mem_pool_id;
+	u16 num_regions;
+	u32 property_flag;
+	u32 shm_addr_lsw;
+	u32 shm_addr_msw;
+	u32 mem_size_bytes;
+} __packed;
+
+struct avcs_cmd_shared_mem_unmap_regions {
+	struct apr_hdr hdr;
+	u32 mem_map_handle;
+} __packed;
+
+struct avcs_cmd_register_topologies {
+	struct apr_hdr hdr;
+	u32 payload_addr_lsw;
+	u32 payload_addr_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+} __packed;
+
+struct avcs_cmd_deregister_topologies {
+	struct apr_hdr hdr;
+	u32 payload_addr_lsw;
+	u32 payload_addr_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+	u32 mode;
+} __packed;
+
+static int q6core_send_sync(struct q6core *core, struct apr_pkt *pkt)
+{
+	int rc;
+
+	core->resp_received = false;
+	core->cmd_status = 0;
+	rc = apr_send_pkt(core->adev, pkt);
+	if (rc < 0)
+		return rc;
+
+	rc = wait_event_timeout(core->wait, core->resp_received,
+				msecs_to_jiffies(1000));
+	if (!rc)
+		return -ETIMEDOUT;
+
+	core->resp_received = false;
+	if (core->cmd_status)
+		return -EINVAL;
+
+	return 0;
+}
+
+int q6core_register_topologies(phys_addr_t paddr, u32 size)
+{
+	struct avcs_cmd_shared_mem_map_regions map_cmd = { 0 };
+	struct avcs_cmd_shared_mem_unmap_regions unmap_cmd = { 0 };
+	struct avcs_cmd_register_topologies reg_cmd = { 0 };
+	struct avcs_cmd_deregister_topologies dereg_cmd = { 0 };
+	u32 map_handle;
+	int rc;
+
+	if (!g_core)
+		return -ENODEV;
+
+	mutex_lock(&g_core->lock);
+
+	dereg_cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+						APR_HDR_LEN(APR_HDR_SIZE),
+						APR_PKT_VER);
+	dereg_cmd.hdr.pkt_size = sizeof(dereg_cmd);
+	dereg_cmd.hdr.opcode = AVCS_CMD_DEREGISTER_TOPOLOGIES;
+	dereg_cmd.mode = 2; /* AVCS_MODE_DEREGISTER_ALL_CUSTOM_TOPOLOGIES */
+	q6core_send_sync(g_core, (struct apr_pkt *)&dereg_cmd);
+
+	map_cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					      APR_HDR_LEN(APR_HDR_SIZE),
+					      APR_PKT_VER);
+	map_cmd.hdr.pkt_size = sizeof(map_cmd);
+	map_cmd.hdr.opcode = AVCS_CMD_SHARED_MEM_MAP_REGIONS;
+	map_cmd.mem_pool_id = AVCS_MEM_POOL_SHMEM8_4K;
+	map_cmd.num_regions = 1;
+	map_cmd.shm_addr_lsw = lower_32_bits(paddr);
+	map_cmd.shm_addr_msw = upper_32_bits(paddr);
+	map_cmd.mem_size_bytes = PAGE_ALIGN(size);
+
+	g_core->mem_map_handle = 0;
+	rc = q6core_send_sync(g_core, (struct apr_pkt *)&map_cmd);
+	if (rc) {
+		dev_err(&g_core->adev->dev, "avcs map_regions failed: %d (status=%u)\n",
+			rc, g_core->cmd_status);
+		goto unlock;
+	}
+	map_handle = g_core->mem_map_handle;
+
+	reg_cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					      APR_HDR_LEN(APR_HDR_SIZE),
+					      APR_PKT_VER);
+	reg_cmd.hdr.pkt_size = sizeof(reg_cmd);
+	reg_cmd.hdr.opcode = AVCS_CMD_REGISTER_TOPOLOGIES;
+	reg_cmd.payload_addr_lsw = lower_32_bits(paddr);
+	reg_cmd.payload_addr_msw = upper_32_bits(paddr);
+	reg_cmd.mem_map_handle = map_handle;
+	reg_cmd.payload_size = size;
+
+	rc = q6core_send_sync(g_core, (struct apr_pkt *)&reg_cmd);
+	if (rc)
+		dev_err(&g_core->adev->dev, "avcs register_topologies failed: %d (status=%u)\n",
+			rc, g_core->cmd_status);
+
+	unmap_cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+						APR_HDR_LEN(APR_HDR_SIZE),
+						APR_PKT_VER);
+	unmap_cmd.hdr.pkt_size = sizeof(unmap_cmd);
+	unmap_cmd.hdr.opcode = AVCS_CMD_SHARED_MEM_UNMAP_REGIONS;
+	unmap_cmd.mem_map_handle = map_handle;
+	q6core_send_sync(g_core, (struct apr_pkt *)&unmap_cmd);
+
+unlock:
+	mutex_unlock(&g_core->lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(q6core_register_topologies);
 
 /**
  * q6core_is_adsp_ready() - Get status of adsp
