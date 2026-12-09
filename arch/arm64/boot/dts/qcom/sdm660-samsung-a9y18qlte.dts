@@ -723,10 +723,19 @@
 };
 
 &q6voicedai {
+	qcom,cvd-v2.2;
+
+	dai@0 {
+		reg = <CS_VOICE>;
+	};
+
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
 
+	dai@2 {
+		reg = <VOICEMMODE2>;
+	};
 };
 
 &q6asmdai {
@@ -798,6 +807,21 @@
 		};
 	};
 
+	cs-voice-dai-link {
+		link-name = "CS-Voice";
+
+		cpu {
+			sound-dai = <&q6voicedai CS_VOICE>;
+		};
+	};
+
+	voicemmode2-dai-link {
+		link-name = "VoiceMMode2";
+
+		cpu {
+			sound-dai = <&q6voicedai VOICEMMODE2>;
+		};
+	};
 
 	int0-mi2s-dai-link {
 		link-name = "Internal MI2S Playback";
