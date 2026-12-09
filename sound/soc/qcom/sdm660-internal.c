@@ -5,7 +5,14 @@
  */
 
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/iio/consumer.h>
+#include <linux/input.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/module.h>
+#include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <sound/pcm.h>
@@ -25,9 +32,48 @@
 #define TDM_BCLK_RATE			6144000
 #define MI2S_BCLK_RATE			1536000
 
+/*
+ * Samsung boards (e.g. Galaxy A9 2018) do not wire the 3.5 mm jack to the
+ * PM660L MBHC. A GPIO reports insertion, a second GPIO reports a button
+ * press, and the mic line voltage with the headset bias on is read through
+ * a PM660 ADC channel: it tells a headset from headphones and decodes the
+ * button. Thresholds in mV are from the stock sec_jack device tree.
+ */
+#define SAMSUNG_JACK_4POLE_MIN_MV	955
+#define SAMSUNG_JACK_MICBIAS		"MIC BIAS External2"
+
+struct samsung_jack_button {
+	int max_mv;
+	enum snd_jack_types btn;
+	int key;
+};
+
+static const struct samsung_jack_button samsung_jack_buttons[] = {
+	{ 382, SND_JACK_BTN_0, KEY_MEDIA },
+	{ 421, SND_JACK_BTN_1, KEY_VOICECOMMAND },
+	{ 520, SND_JACK_BTN_2, KEY_VOLUMEUP },
+	{ 800, SND_JACK_BTN_3, KEY_VOLUMEDOWN },
+};
+
+struct samsung_jack {
+	struct snd_soc_card *card;
+	struct snd_soc_jack *jack;
+	struct gpio_desc *det_gpio;
+	struct gpio_desc *key_gpio;
+	struct iio_channel *adc;
+	struct delayed_work det_work;
+	struct delayed_work key_work;
+	struct mutex lock;
+	int det_irq;
+	int key_irq;
+	int status;
+	bool bias_on;
+};
+
 struct sdm660_int_snd_data {
 	struct snd_soc_jack jack;
 	bool jack_setup;
+	struct samsung_jack *sjack;
 	uint32_t pri_tdm_clk_count;
 	uint32_t sec_tdm_clk_count;
 	uint32_t int0_mi2s_clk_count;
@@ -326,6 +372,15 @@ static int sdm660_int_dai_init(struct snd_soc_pcm_runtime *rtd)
 		data->jack_setup = true;
 	}
 
+	if (data->sjack) {
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(samsung_jack_buttons); i++)
+			snd_jack_set_key(data->jack.jack, samsung_jack_buttons[i].btn,
+					 samsung_jack_buttons[i].key);
+		return 0;
+	}
+
 	switch (cpu->id) {
 	case INT0_MI2S_RX:
 		jack = data->jack.jack;
@@ -367,6 +422,196 @@ static void snd_sdm660_int_add_ops(struct snd_soc_card *card)
 static const struct snd_soc_dapm_widget snd_sdm660_int_dapm_widgets[] = {
 };
 
+/* Must be called with sj->lock held */
+static void samsung_jack_set_bias(struct samsung_jack *sj, bool on)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(sj->card);
+
+	if (sj->bias_on == on)
+		return;
+
+	if (on)
+		snd_soc_dapm_force_enable_pin(dapm, SAMSUNG_JACK_MICBIAS);
+	else
+		snd_soc_dapm_disable_pin(dapm, SAMSUNG_JACK_MICBIAS);
+	snd_soc_dapm_sync(dapm);
+	sj->bias_on = on;
+}
+
+static int samsung_jack_read_mv(struct samsung_jack *sj)
+{
+	int uv, ret;
+
+	ret = iio_read_channel_processed(sj->adc, &uv);
+	if (ret < 0) {
+		dev_err(sj->card->dev, "jack ADC read failed: %d\n", ret);
+		return ret;
+	}
+
+	return uv / 1000;
+}
+
+static void samsung_jack_det_work(struct work_struct *work)
+{
+	struct samsung_jack *sj = container_of(work, struct samsung_jack, det_work.work);
+	int status = 0, mv = -1, i;
+
+	mutex_lock(&sj->lock);
+
+	if (gpiod_get_value_cansleep(sj->det_gpio)) {
+		samsung_jack_set_bias(sj, true);
+		/* Let the bias settle; take the last of a few readings */
+		for (i = 0; i < 3; i++) {
+			msleep(50);
+			mv = samsung_jack_read_mv(sj);
+		}
+		if (mv >= SAMSUNG_JACK_4POLE_MIN_MV) {
+			status = SND_JACK_HEADSET;
+		} else {
+			status = SND_JACK_HEADPHONE;
+			samsung_jack_set_bias(sj, false);
+		}
+		/* The plug may have been pulled while we measured */
+		if (!gpiod_get_value_cansleep(sj->det_gpio)) {
+			status = 0;
+			samsung_jack_set_bias(sj, false);
+		}
+	} else {
+		samsung_jack_set_bias(sj, false);
+	}
+
+	if (status != sj->status) {
+		dev_info(sj->card->dev, "jack: %s (%d mV)\n",
+			 status == SND_JACK_HEADSET ? "headset" :
+			 status ? "headphones" : "removed", mv);
+		sj->status = status;
+		snd_soc_jack_report(sj->jack, status, SND_JACK_HEADSET | SND_JACK_BTN_0 |
+				    SND_JACK_BTN_1 | SND_JACK_BTN_2 | SND_JACK_BTN_3);
+	}
+
+	mutex_unlock(&sj->lock);
+	enable_irq(sj->det_irq);
+}
+
+static void samsung_jack_key_work(struct work_struct *work)
+{
+	struct samsung_jack *sj = container_of(work, struct samsung_jack, key_work.work);
+	int btn = 0, mv, i;
+
+	mutex_lock(&sj->lock);
+
+	if (sj->status != SND_JACK_HEADSET)
+		goto out;
+
+	if (gpiod_get_value_cansleep(sj->key_gpio)) {
+		mv = samsung_jack_read_mv(sj);
+		for (i = 0; mv >= 0 && i < ARRAY_SIZE(samsung_jack_buttons); i++) {
+			if (mv <= samsung_jack_buttons[i].max_mv) {
+				btn = samsung_jack_buttons[i].btn;
+				break;
+			}
+		}
+		dev_dbg(sj->card->dev, "jack button %#x (%d mV)\n", btn, mv);
+	}
+
+	snd_soc_jack_report(sj->jack, sj->status | btn,
+			    SND_JACK_BTN_0 | SND_JACK_BTN_1 | SND_JACK_BTN_2 | SND_JACK_BTN_3);
+out:
+	mutex_unlock(&sj->lock);
+	enable_irq(sj->key_irq);
+}
+
+/*
+ * Plug and button lines bounce for thousands of edges on insertion: mask
+ * the line until its debounce work has run, as the stock sec_jack does.
+ */
+static irqreturn_t samsung_jack_det_irq(int irq, void *arg)
+{
+	struct samsung_jack *sj = arg;
+
+	disable_irq_nosync(irq);
+	mod_delayed_work(system_power_efficient_wq, &sj->det_work, msecs_to_jiffies(150));
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t samsung_jack_key_irq(int irq, void *arg)
+{
+	struct samsung_jack *sj = arg;
+
+	disable_irq_nosync(irq);
+	mod_delayed_work(system_power_efficient_wq, &sj->key_work, msecs_to_jiffies(30));
+	return IRQ_HANDLED;
+}
+
+static int samsung_jack_parse(struct device *dev, struct sdm660_int_snd_data *data)
+{
+	struct samsung_jack *sj;
+
+	if (!of_property_present(dev->of_node, "samsung,jack-det-gpios"))
+		return 0;
+
+	sj = devm_kzalloc(dev, sizeof(*sj), GFP_KERNEL);
+	if (!sj)
+		return -ENOMEM;
+
+	sj->det_gpio = devm_gpiod_get(dev, "samsung,jack-det", GPIOD_IN);
+	if (IS_ERR(sj->det_gpio))
+		return dev_err_probe(dev, PTR_ERR(sj->det_gpio), "jack detect GPIO\n");
+
+	sj->key_gpio = devm_gpiod_get(dev, "samsung,jack-key", GPIOD_IN);
+	if (IS_ERR(sj->key_gpio))
+		return dev_err_probe(dev, PTR_ERR(sj->key_gpio), "jack key GPIO\n");
+
+	sj->adc = devm_iio_channel_get(dev, "jack");
+	if (IS_ERR(sj->adc))
+		return dev_err_probe(dev, PTR_ERR(sj->adc), "jack ADC channel\n");
+
+	mutex_init(&sj->lock);
+	INIT_DELAYED_WORK(&sj->det_work, samsung_jack_det_work);
+	INIT_DELAYED_WORK(&sj->key_work, samsung_jack_key_work);
+	data->sjack = sj;
+	return 0;
+}
+
+static int snd_sdm660_int_late_probe(struct snd_soc_card *card)
+{
+	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct samsung_jack *sj = data->sjack;
+	struct device *dev = card->dev;
+	int ret;
+
+	if (!sj)
+		return 0;
+
+	sj->card = card;
+	sj->jack = &data->jack;
+
+	sj->det_irq = gpiod_to_irq(sj->det_gpio);
+	sj->key_irq = gpiod_to_irq(sj->key_gpio);
+	/* Mask at once rather than on the next edge, so a bounce stays quiet */
+	irq_set_status_flags(sj->det_irq, IRQ_DISABLE_UNLAZY);
+	irq_set_status_flags(sj->key_irq, IRQ_DISABLE_UNLAZY);
+	/* The boot-time check below enables the detect line when it runs */
+	ret = devm_request_threaded_irq(dev, sj->det_irq, NULL,
+					samsung_jack_det_irq,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
+					IRQF_NO_AUTOEN,
+					"jack-detect", sj);
+	if (ret)
+		return dev_err_probe(dev, ret, "jack detect IRQ\n");
+
+	ret = devm_request_threaded_irq(dev, sj->key_irq, NULL,
+					samsung_jack_key_irq,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"jack-key", sj);
+	if (ret)
+		return dev_err_probe(dev, ret, "jack key IRQ\n");
+
+	/* Report a plug that was already in at boot */
+	mod_delayed_work(system_power_efficient_wq, &sj->det_work, msecs_to_jiffies(500));
+	return 0;
+}
+
 static int snd_sdm660_int_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -379,7 +624,7 @@ static int snd_sdm660_int_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	data = devm_kzalloc(dev, sizeof(struct sdm660_int_snd_data), GFP_KERNEL);
-	if (!card)
+	if (!data)
 		return -ENOMEM;
 
 	card->driver_name = "sdm660-internal";
@@ -387,6 +632,11 @@ static int snd_sdm660_int_probe(struct platform_device *pdev)
 	card->num_dapm_widgets = ARRAY_SIZE(snd_sdm660_int_dapm_widgets);
 	card->dev = dev;
 	card->owner = THIS_MODULE;
+	card->late_probe = snd_sdm660_int_late_probe;
+
+	ret = samsung_jack_parse(dev, data);
+	if (ret)
+		return ret;
 
 	ret = qcom_snd_parse_of(card);
 	if (ret)
@@ -401,6 +651,13 @@ static int snd_sdm660_int_probe(struct platform_device *pdev)
 
 static void snd_sdm660_int_remove(struct platform_device *pdev)
 {
+	struct snd_soc_card *card = platform_get_drvdata(pdev);
+	struct sdm660_int_snd_data *data = card ? snd_soc_card_get_drvdata(card) : NULL;
+
+	if (data && data->sjack) {
+		cancel_delayed_work_sync(&data->sjack->det_work);
+		cancel_delayed_work_sync(&data->sjack->key_work);
+	}
 }
 
 static const struct of_device_id snd_sdm660_int_device_id[] = {
