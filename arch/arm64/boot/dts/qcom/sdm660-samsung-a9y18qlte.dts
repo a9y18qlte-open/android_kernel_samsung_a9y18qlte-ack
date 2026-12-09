@@ -340,6 +340,18 @@
 &tlmm {
 	gpio-reserved-ranges = <8 4>;
 
+	jack_default: jack-default-state {
+		/*
+		 * 43: plug detect, 44: headset button (both active low).
+		 * The board pulls them up, so like stock leave them unpulled.
+		 */
+		pins = "gpio43", "gpio44";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	i2c_s2dos_default: i2c-s2dos-default-state {
 		pins = "gpio66", "gpio70";
 		function = "gpio";
@@ -674,8 +686,17 @@
 &sound {
 	compatible = "qcom,sdm660-internal-sndcard";
 	model = "Samsung Galaxy A9 (2018)";
-	pinctrl-0 = <&cdc_pdm_default>, <&cdc_comp_default>, <&cdc_dmic_default>, <&tert_mi2s_active>;
+	pinctrl-0 = <&cdc_pdm_default>, <&cdc_comp_default>, <&cdc_dmic_default>, <&tert_mi2s_active>,
+		    <&jack_default>, <&jack_adc_default>, <&jack_mdet_default>;
 	pinctrl-names = "default";
+	/*
+	 * The jack is not wired to the codec MBHC: GPIOs report plug and
+	 * button, and the mic line is measured through PM660 GPIO6.
+	 */
+	samsung,jack-det-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
+	samsung,jack-key-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+	io-channels = <&pm660_adc ADC5_GPIO6>;
+	io-channel-names = "jack";
 	audio-routing =
 		"RX_BIAS", "Digital MCLK",
 		"INT_LDO_H", "Digital MCLK",
@@ -768,7 +789,45 @@
 	};
 };
 
+&pm660_adc {
+	channel@17 {
+		reg = <ADC5_GPIO6>;
+		label = "ear_adc";
+		qcom,pre-scaling = <1 1>;
+		qcom,hw-settle-time = <200>;
+		qcom,decimation = <256>;
+	};
+
+	/* Stock moisture channel: the plug detect line */
+	channel@13 {
+		reg = <ADC5_GPIO2>;
+		label = "ear_mdet";
+		qcom,pre-scaling = <1 1>;
+		qcom,hw-settle-time = <200>;
+		qcom,decimation = <256>;
+	};
+};
+
 &pm660_gpios {
+	jack_mdet_default: jack-mdet-default-state {
+		/*
+		 * GPIO3 sits on the plug detect line (stock moisture sense).
+		 * Its reset pull-down holds the line near 1 V, so TLMM 43
+		 * reads "inserted" with an empty jack. Stock leaves it unpulled.
+		 */
+		pins = "gpio3";
+		function = "normal";
+		input-enable;
+		bias-disable;
+	};
+
+	jack_adc_default: jack-adc-default-state {
+		/* Analog input for the ADC; stock leaves it high impedance */
+		pins = "gpio6";
+		function = "normal";
+		bias-high-impedance;
+	};
+
 	hall_default: hall-default-state {
 		pins = "gpio13";
 		function = "normal";
