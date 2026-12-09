@@ -19,12 +19,14 @@ static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 		return Q6VOICE_PATH_VOICE;
 	case VOICEMMODE1:
 		return Q6VOICE_PATH_VOICEMMODE1;
+	case VOICEMMODE2:
+		return Q6VOICE_PATH_VOICEMMODE2;
 	}
 
 	return Q6VOICE_PATH_COUNT;
 }
 
-static int q6voice_dai_startup(struct snd_pcm_substream *substream,
+static int q6voice_dai_prepare(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
 	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
@@ -96,6 +98,29 @@ static struct snd_soc_dai_driver q6voice_dais[] = {
 		},
 		.capture = {
 			.stream_name =	"VOICEMMODE1 Capture",
+			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
+			.rates =	SNDRV_PCM_RATE_8000,
+			.rate_min =	8000,
+			.rate_max =	8000,
+			.channels_min =	1,
+			.channels_max =	1,
+		},
+		.ops = &q6voice_dai_ops,
+	},
+	{
+		.id = VOICEMMODE2,
+		.name = "VOICEMMODE2",
+		.playback = {
+			.stream_name =	"VOICEMMODE2 Playback",
+			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
+			.rates =	SNDRV_PCM_RATE_8000,
+			.rate_min =	8000,
+			.rate_max =	8000,
+			.channels_min =	1,
+			.channels_max =	1,
+		},
+		.capture = {
+			.stream_name =	"VOICEMMODE2 Capture",
 			.formats =	SNDRV_PCM_FMTBIT_S16_LE,
 			.rates =	SNDRV_PCM_RATE_8000,
 			.rate_min =	8000,
@@ -477,6 +502,11 @@ static const struct snd_kcontrol_new voicemmode1_tx_mixer_controls[] = {
 		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
 };
 
+static const struct snd_kcontrol_new voicemmode2_tx_mixer_controls[] = {
+	SOC_SINGLE_EXT("INT3_MI2S_TX", INT3_MI2S_TX, VOICEMMODE2, 1, 0,
+		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
+};
+
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", PRIMARY_MI2S_RX, CS_VOICE, 1, 0,
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
@@ -495,6 +525,8 @@ static const struct snd_kcontrol_new tertiary_mi2s_rx_mixer_controls[] = {
 	SOC_SINGLE_EXT("CS-Voice", TERTIARY_MI2S_RX, CS_VOICE, 1, 0,
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
 	SOC_SINGLE_EXT("VoiceMMode1", TERTIARY_MI2S_RX, VOICEMMODE1, 1, 0,
+		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
+	SOC_SINGLE_EXT("VoiceMMode2", TERTIARY_MI2S_RX, VOICEMMODE2, 1, 0,
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
 };
 
@@ -846,6 +878,8 @@ static const struct snd_kcontrol_new int0_mi2s_rx_mixer_controls[] = {
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
 	SOC_SINGLE_EXT("VoiceMMode1", INT0_MI2S_RX, VOICEMMODE1, 1, 0,
 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
+	SOC_SINGLE_EXT("VoiceMMode2", INT0_MI2S_RX, VOICEMMODE2, 1, 0,
+		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
 };
 
 static const struct snd_kcontrol_new int1_mi2s_rx_mixer_controls[] = {
@@ -901,6 +935,11 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("VoiceMMode1 Capture Mixer", SND_SOC_NOPM, 0, 0,
 			   voicemmode1_tx_mixer_controls,
 			   ARRAY_SIZE(voicemmode1_tx_mixer_controls)),
+	SND_SOC_DAPM_AIF_IN("VOICEMMODE2_DL1", "VOICEMMODE2 Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("VOICEMMODE2_UL1", "VOICEMMODE2 Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_MIXER("VoiceMMode2 Capture Mixer", SND_SOC_NOPM, 0, 0,
+			   voicemmode2_tx_mixer_controls,
+			   ARRAY_SIZE(voicemmode2_tx_mixer_controls)),
 	SND_SOC_DAPM_MIXER("PRI_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   primary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(primary_mi2s_rx_mixer_controls)),
@@ -1315,6 +1354,10 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "QUIN_TDM_RX_6 Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "QUIN_TDM_RX_7 Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "INT0_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+	{ "TERT_MI2S_RX Voice Mixer",	"VoiceMMode2",	"VOICEMMODE2_DL1" },
+	{ "INT0_MI2S_RX Voice Mixer",	"VoiceMMode2",	"VOICEMMODE2_DL1" },
+	{ "VoiceMMode2 Capture Mixer",	"INT3_MI2S_TX",	"INT3_MI2S_TX" },
+	{ "VOICEMMODE2_UL1",		NULL,		"VoiceMMode2 Capture Mixer" },
 	{ "INT1_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "INT2_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
 	{ "INT3_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
