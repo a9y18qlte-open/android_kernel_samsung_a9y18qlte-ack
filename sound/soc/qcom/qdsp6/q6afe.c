@@ -652,6 +652,7 @@ struct q6afe_port {
 	int token;
 	int id;
 	int cfg_type;
+	u32 topology_id;
 	struct q6afe *afe;
 	struct kref refcount;
 	struct list_head node;
@@ -1710,6 +1711,84 @@ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
  *
  * Return: Will be an negative on packet size on success.
  */
+#define AFE_PARAM_ID_SET_TOPOLOGY	0x0001025A
+#define AFE_API_VERSION_TOPOLOGY_V1	0x1
+
+static struct q6afe *q6afe_instance;
+
+static int q6afe_port_send_topology(struct q6afe_port *port)
+{
+	struct {
+		u32 minor_version;
+		u32 topology_id;
+	} __packed topo = {
+		.minor_version = AFE_API_VERSION_TOPOLOGY_V1,
+		.topology_id = port->topology_id,
+	};
+
+	if (!port->topology_id)
+		return 0;
+
+	return q6afe_port_set_param_v2(port, &topo, AFE_PARAM_ID_SET_TOPOLOGY,
+				       AFE_MODULE_AUDIO_DEV_INTERFACE,
+				       sizeof(topo));
+}
+
+/**
+ * q6afe_port_set_topology() - Set the AFE topology used at port start
+ *
+ * @port: Instance of afe port
+ * @topology_id: topology id, 0 for the default one
+ */
+void q6afe_port_set_topology(struct q6afe_port *port, u32 topology_id)
+{
+	port->topology_id = topology_id;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_set_topology);
+
+/**
+ * q6afe_port_set_module_param() - Send an in-band parameter to a port module
+ *
+ * @port_id: AFE port id (e.g. 0x1004 for TERTIARY_MI2S_RX)
+ * @module_id: module in the port topology
+ * @param_id: parameter id
+ * @data: payload
+ * @size: payload size in bytes
+ *
+ * Return: 0 on success, negative error code otherwise.
+ */
+int q6afe_port_set_module_param(u16 port_id, u32 module_id, u32 param_id,
+				const void *data, int size)
+{
+	struct q6afe *afe = q6afe_instance;
+	struct q6afe_port *p, *port = NULL;
+	unsigned long flags;
+	int ret;
+
+	if (!afe)
+		return -EPROBE_DEFER;
+
+	spin_lock_irqsave(&afe->port_list_lock, flags);
+	list_for_each_entry(p, &afe->port_list, node) {
+		if (p->id == port_id) {
+			port = p;
+			kref_get(&port->refcount);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&afe->port_list_lock, flags);
+
+	if (!port)
+		return -ENODEV;
+
+	ret = q6afe_port_set_param_v2(port, (void *)data, param_id, module_id,
+				      size);
+	q6afe_port_put(port);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_set_module_param);
+
 int q6afe_port_start(struct q6afe_port *port)
 {
 	struct afe_port_cmd_device_start *start;
@@ -1719,6 +1798,11 @@ int q6afe_port_start(struct q6afe_port *port)
 	struct apr_pkt *pkt;
 	int pkt_size;
 	void *p;
+
+	ret = q6afe_port_send_topology(port);
+	if (ret)
+		dev_err(afe->dev, "AFE topology 0x%x for port 0x%x failed %d\n",
+			port->topology_id, port_id, ret);
 
 	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
 				       AFE_MODULE_AUDIO_DEV_INTERFACE,
@@ -1973,10 +2057,17 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 }
 EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
 
+static void q6afe_clear_instance(void *data)
+{
+	if (q6afe_instance == data)
+		q6afe_instance = NULL;
+}
+
 static int q6afe_probe(struct apr_device *adev)
 {
 	struct q6afe *afe;
 	struct device *dev = &adev->dev;
+	int ret;
 
 	afe = devm_kzalloc(dev, sizeof(*afe), GFP_KERNEL);
 	if (!afe)
@@ -1991,6 +2082,10 @@ static int q6afe_probe(struct apr_device *adev)
 	spin_lock_init(&afe->port_list_lock);
 
 	dev_set_drvdata(dev, afe);
+	q6afe_instance = afe;
+	ret = devm_add_action_or_reset(dev, q6afe_clear_instance, afe);
+	if (ret)
+		return ret;
 
 	return devm_of_platform_populate(dev);
 }
