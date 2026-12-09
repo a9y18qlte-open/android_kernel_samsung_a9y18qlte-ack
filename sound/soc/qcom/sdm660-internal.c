@@ -489,6 +489,13 @@ static void samsung_jack_det_work(struct work_struct *work)
 				    SND_JACK_BTN_1 | SND_JACK_BTN_2 | SND_JACK_BTN_3);
 	}
 
+	if (!!gpiod_get_value_cansleep(sj->det_gpio) != !!sj->status) {
+		mutex_unlock(&sj->lock);
+		mod_delayed_work(system_power_efficient_wq, &sj->det_work,
+				 msecs_to_jiffies(50));
+		return;
+	}
+
 	mutex_unlock(&sj->lock);
 	enable_irq(sj->det_irq);
 }
