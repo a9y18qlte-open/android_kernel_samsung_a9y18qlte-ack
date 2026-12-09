@@ -289,6 +289,14 @@
 	status = "okay";
 };
 
+&ipa_bam {
+	status = "okay";
+};
+
+&ipa {
+	status = "okay";
+};
+
 &remoteproc_mss {
 	firmware-name = "modem/image/mba.mbn", "modem/image/modem.mdt";
 	status = "okay";
@@ -718,6 +726,7 @@
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
+
 };
 
 &q6asmdai {
@@ -788,6 +797,7 @@
 			sound-dai = <&q6voicedai VOICEMMODE1>;
 		};
 	};
+
 
 	int0-mi2s-dai-link {
 		link-name = "Internal MI2S Playback";
