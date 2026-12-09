@@ -340,6 +340,14 @@
 &tlmm {
 	gpio-reserved-ranges = <8 4>;
 
+	/* LDO for the digital mics; the stock machine driver drives it high at probe */
+	dmic-ldo-en-hog {
+		gpio-hog;
+		gpios = <24 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "dmic-ldo-en";
+	};
+
 	jack_default: jack-default-state {
 		/*
 		 * 43: plug detect, 44: headset button (both active low).
@@ -622,6 +630,23 @@
 };
 
 &lpi_tlmm {
+	/*
+	 * sdm630.dtsi drives the DMIC12 data pin (gpio27) and leaves the
+	 * DMIC34 clock pin (gpio28) as an input, so DMIC3/4 get no clock.
+	 * Stock drives both clocks (26, 28) and reads both data pins (27, 29).
+	 */
+	cdc-dmic-default-state {
+		dmic1-data-pins {
+			/delete-property/ output-high;
+			input-enable;
+		};
+
+		dmic2-clk-pins {
+			/delete-property/ input-enable;
+			output-high;
+		};
+	};
+
 	tert_mi2s_active: tert-mi2s-active-state {
 		clk-pins {
 			pins = "gpio4";
@@ -697,6 +722,10 @@
 	samsung,jack-key-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
 	io-channels = <&pm660_adc ADC5_GPIO6>;
 	io-channel-names = "jack";
+	/* Main mic (DMIC2) and the DMIC1 slot share the DMIC12 clock and data pins */
+	/* DMIC3 (DMIC34 clock and data) is the secondary mic */
+	widgets = "Microphone", "Built-in Mic",
+		  "Microphone", "Secondary Mic";
 	audio-routing =
 		"RX_BIAS", "Digital MCLK",
 		"INT_LDO_H", "Digital MCLK",
@@ -709,6 +738,9 @@
 		"PDM_RX2", "Digital PDM_RX2",
 		"PDM_RX3", "Digital PDM_RX3",
 		"Digital LPASS_PDM_TX", "PDM_TX",
+		"Digital DMIC1", "Built-in Mic",
+		"Digital DMIC2", "Built-in Mic",
+		"Digital DMIC3", "Secondary Mic",
 		"AMIC2", "MIC BIAS External2";
 
 	mm1-dai-link {
