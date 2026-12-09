@@ -549,10 +549,12 @@ static int pm8916_wcd_analog_enable_micbias_int2(struct
 					      CDC_A_MICB_2_PULL_DOWN_EN_MASK, 0);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
-		pm8916_mbhc_configure_bias(wcd, true);
+		if (wcd->jack)
+			pm8916_mbhc_configure_bias(wcd, true);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		pm8916_mbhc_configure_bias(wcd, false);
+		if (wcd->jack)
+			pm8916_mbhc_configure_bias(wcd, false);
 		break;
 	}
 
@@ -874,7 +876,12 @@ static int pm8916_wcd_analog_probe(struct snd_soc_component *component)
 			    RST_CTL_DIG_SW_RST_N_MASK,
 			    RST_CTL_DIG_SW_RST_N_REMOVE_RESET);
 
-	pm8916_wcd_setup_mbhc(priv);
+	/*
+	 * MBHC is set up once a jack is attached. Boards that detect the
+	 * jack some other way (Samsung: GPIOs plus an ADC) need it left at
+	 * its reset state: the running MBHC clamps the mic line and loads the
+	 * detect contacts.
+	 */
 
 	return 0;
 }
@@ -1110,6 +1117,8 @@ static int pm8916_wcd_analog_set_jack(struct snd_soc_component *component,
 	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
 
 	wcd->jack = jack;
+	if (jack)
+		pm8916_wcd_setup_mbhc(wcd);
 
 	return 0;
 }
