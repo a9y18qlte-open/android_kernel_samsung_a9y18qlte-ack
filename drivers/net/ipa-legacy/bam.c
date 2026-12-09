@@ -316,7 +316,7 @@ static void bam_channel_teardown_one(struct ipa_dma *ipa_dma, u32 channel_id)
 static int bam_channel_setup(struct ipa_dma *ipa_dma)
 {
 	u32 channel_id = 0;
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&ipa_dma->mutex);
 
