@@ -231,18 +231,10 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 	cmd.param_data.param_size = sizeof(struct vss_param_vocproc_dev_channel_info);
 	cmd.param_data.reserved = 0;
 
-	if (is_tx)
-		cmd.param_data.channel_info.num_channels = 1;
-	else
-		cmd.param_data.channel_info.num_channels = 2;
-
+	cmd.param_data.channel_info.num_channels = 2;
 	cmd.param_data.channel_info.bits_per_sample = 16;
 	cmd.param_data.channel_info.channel_mapping[0] = 1;
-
-	if (is_tx)
-		cmd.param_data.channel_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.channel_info.channel_mapping[1] = 1;
+	cmd.param_data.channel_info.channel_mapping[1] = 2;
 
 	cmd.param_data.channel_info.channel_mapping[2] = 0;
 	cmd.param_data.channel_info.channel_mapping[3] = 0;
@@ -299,6 +291,27 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
 	return q6voice_common_send(cvp, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
+
+#define VSS_IVOCPROC_CMD_TOPOLOGY_SET_DEV_CHANNELS	0x00013199
+
+struct vss_cvp_cmd_topology_set_dev_channels {
+	struct apr_hdr hdr;
+	u16 tx_num_channels;
+	u16 rx_num_channels;
+} __packed;
+
+int q6cvp_send_dev_channels(struct q6voice_session *cvp, u16 tx_ch, u16 rx_ch)
+{
+	struct vss_cvp_cmd_topology_set_dev_channels cmd = { 0 };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_TOPOLOGY_SET_DEV_CHANNELS;
+	cmd.tx_num_channels = tx_ch;
+	cmd.rx_num_channels = rx_ch;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_send_dev_channels);
 
 int q6cvp_topology_commit(struct q6voice_session *cvp)
 {
