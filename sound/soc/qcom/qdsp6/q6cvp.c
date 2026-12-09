@@ -380,6 +380,119 @@ int q6cvp_set_vol_step(struct q6voice_session *cvp, u32 value)
 }
 EXPORT_SYMBOL_GPL(q6cvp_set_vol_step);
 
+#define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG		0x00011371
+#define VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG	0x00011372
+#define VSS_IVOCPROC_CMD_REGISTER_STATIC_CAL_DATA	0x00013079
+#define VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CAL_DATA	0x0001307A
+#define VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CAL_DATA	0x0001307B
+#define VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CAL_DATA	0x0001307C
+#define Q6CVP_MAX_COL_INFO_SIZE				324
+
+struct vss_cvp_cmd_register_dev_cfg {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
+
+struct vss_cvp_cmd_register_cal_data {
+	struct apr_hdr hdr;
+	u32 cal_mem_handle;
+	u32 cal_mem_address_lsw;
+	u32 cal_mem_address_msw;
+	u32 cal_mem_size;
+	u8 column_info[Q6CVP_MAX_COL_INFO_SIZE];
+} __packed;
+
+int q6cvp_register_dev_cfg(struct q6voice_session *cvp, u32 mem_handle,
+			   phys_addr_t paddr, u32 size)
+{
+	struct vss_cvp_cmd_register_dev_cfg cmd = { 0 };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG;
+	cmd.mem_handle = mem_handle;
+	cmd.mem_address_lsw = lower_32_bits(paddr);
+	cmd.mem_address_msw = upper_32_bits(paddr);
+	cmd.mem_size = size;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_dev_cfg);
+
+static int q6cvp_send_cal_cmd(struct q6voice_session *cvp, u32 opcode,
+			      u32 mem_handle, phys_addr_t paddr, u32 size,
+			      const u8 *col_info, u32 col_size)
+{
+	struct vss_cvp_cmd_register_cal_data *cmd;
+	int ret;
+
+	if (!col_info || col_size == 0 || col_size > Q6CVP_MAX_COL_INFO_SIZE)
+		return -EINVAL;
+
+	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->hdr.pkt_size = sizeof(*cmd);
+	cmd->hdr.opcode = opcode;
+	cmd->cal_mem_handle = mem_handle;
+	cmd->cal_mem_address_lsw = lower_32_bits(paddr);
+	cmd->cal_mem_address_msw = upper_32_bits(paddr);
+	cmd->cal_mem_size = size;
+	memcpy(cmd->column_info, col_info, col_size);
+
+	ret = q6voice_common_send(cvp, &cmd->hdr);
+	kfree(cmd);
+	return ret;
+}
+
+int q6cvp_register_cal(struct q6voice_session *cvp, u32 mem_handle,
+		       phys_addr_t paddr, u32 size,
+		       const u8 *col_info, u32 col_size)
+{
+	return q6cvp_send_cal_cmd(cvp, VSS_IVOCPROC_CMD_REGISTER_STATIC_CAL_DATA,
+				  mem_handle, paddr, size, col_info, col_size);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_cal);
+
+int q6cvp_register_vol_cal(struct q6voice_session *cvp, u32 mem_handle,
+			   phys_addr_t paddr, u32 size,
+			   const u8 *col_info, u32 col_size)
+{
+	return q6cvp_send_cal_cmd(cvp, VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CAL_DATA,
+				  mem_handle, paddr, size, col_info, col_size);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_vol_cal);
+
+static int q6cvp_send_simple_cmd(struct q6voice_session *cvp, u32 opcode)
+{
+	struct apr_pkt cmd;
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = opcode;
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+
+int q6cvp_deregister_cal(struct q6voice_session *cvp)
+{
+	return q6cvp_send_simple_cmd(cvp, VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CAL_DATA);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_cal);
+
+int q6cvp_deregister_vol_cal(struct q6voice_session *cvp)
+{
+	return q6cvp_send_simple_cmd(cvp, VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CAL_DATA);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_vol_cal);
+
+int q6cvp_deregister_dev_cfg(struct q6voice_session *cvp)
+{
+	return q6cvp_send_simple_cmd(cvp, VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_dev_cfg);
+
 static int q6cvp_probe(struct apr_device *adev)
 {
 	return q6voice_common_probe(adev, Q6VOICE_SERVICE_CVP);

@@ -19,5 +19,16 @@ int q6cvp_topology_commit(struct q6voice_session *cvp);
 int q6cvp_enable(struct q6voice_session *cvp, bool enable);
 int q6cvp_mute(struct q6voice_session *cvp, u16 direction, bool mute);
 int q6cvp_set_vol_step(struct q6voice_session *cvp, u32 value);
+int q6cvp_register_dev_cfg(struct q6voice_session *cvp, u32 mem_handle,
+			   phys_addr_t paddr, u32 size);
+int q6cvp_register_cal(struct q6voice_session *cvp, u32 mem_handle,
+		       phys_addr_t paddr, u32 size,
+		       const u8 *col_info, u32 col_size);
+int q6cvp_register_vol_cal(struct q6voice_session *cvp, u32 mem_handle,
+			   phys_addr_t paddr, u32 size,
+			   const u8 *col_info, u32 col_size);
+int q6cvp_deregister_cal(struct q6voice_session *cvp);
+int q6cvp_deregister_vol_cal(struct q6voice_session *cvp);
+int q6cvp_deregister_dev_cfg(struct q6voice_session *cvp);
 
 #endif /*_Q6_CVP_H */

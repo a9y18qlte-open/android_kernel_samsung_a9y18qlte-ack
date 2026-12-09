@@ -77,6 +77,57 @@ int q6cvs_mute(struct q6voice_session *cvs, u16 direction, bool mute)
 }
 EXPORT_SYMBOL_GPL(q6cvs_mute);
 
+#define VSS_ISTREAM_CMD_REGISTER_STATIC_CAL_DATA	0x0001307D
+#define VSS_ISTREAM_CMD_DEREGISTER_STATIC_CAL_DATA	0x0001307E
+#define Q6CVS_MAX_COL_INFO_SIZE				324
+
+struct vss_cvs_cmd_register_cal_data {
+	struct apr_hdr hdr;
+	u32 cal_mem_handle;
+	u32 cal_mem_address_lsw;
+	u32 cal_mem_address_msw;
+	u32 cal_mem_size;
+	u8 column_info[Q6CVS_MAX_COL_INFO_SIZE];
+} __packed;
+
+int q6cvs_register_cal(struct q6voice_session *cvs, u32 mem_handle,
+		       phys_addr_t paddr, u32 size,
+		       const u8 *col_info, u32 col_size)
+{
+	struct vss_cvs_cmd_register_cal_data *cmd;
+	int ret;
+
+	if (!col_info || col_size == 0 || col_size > Q6CVS_MAX_COL_INFO_SIZE)
+		return -EINVAL;
+
+	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->hdr.pkt_size = sizeof(*cmd);
+	cmd->hdr.opcode = VSS_ISTREAM_CMD_REGISTER_STATIC_CAL_DATA;
+	cmd->cal_mem_handle = mem_handle;
+	cmd->cal_mem_address_lsw = lower_32_bits(paddr);
+	cmd->cal_mem_address_msw = upper_32_bits(paddr);
+	cmd->cal_mem_size = size;
+	memcpy(cmd->column_info, col_info, col_size);
+
+	ret = q6voice_common_send(cvs, &cmd->hdr);
+	kfree(cmd);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6cvs_register_cal);
+
+int q6cvs_deregister_cal(struct q6voice_session *cvs)
+{
+	struct apr_pkt cmd;
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_ISTREAM_CMD_DEREGISTER_STATIC_CAL_DATA;
+	return q6voice_common_send(cvs, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_deregister_cal);
+
 static int q6cvs_probe(struct apr_device *adev)
 {
 	return q6voice_common_probe(adev, Q6VOICE_SERVICE_CVS);
