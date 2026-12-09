@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/bitfield.h>
+#include <linux/firmware.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
 #include <sound/soc.h>
+
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE)
+#include "../qcom/qdsp6/q6afe.h"
+#define TFA_HAVE_Q6AFE 1
+#endif
 
 #define TFA987X_SYS_CTRL0		0x00
 #define TFA987X_SYS_CTRL0_PWDN_MSK	BIT(0)
@@ -61,13 +69,194 @@
 #define TFA9874_DCDC_CTRL6_DCVOF_MSK	GENMASK(8, 3)
 #define TFA9874_DCDC_CTRL6_DCVOS_MSK	GENMASK(14, 9)
 
+#define TFA987X_MTP0			0xf0
+#define TFA987X_MTP0_MTPEX_MSK		BIT(1)
+#define TFA987X_R25C			0xf5
+
+/*
+ * Speaker protection for the TFA9872 runs in the NXP TFADSP module of the
+ * Qualcomm ADSP, on the AFE port that feeds the amp. The firmware file holds
+ * the cold start messages (24-bit packed) taken from the NXP container; they
+ * are sent as one multi-message ("mm"), ending with SetRe25 from the MTP.
+ */
+#define TFADSP_MODULE_ID		0x1000B910
+#define TFADSP_PARAM_SEND_MSG		0x1000B921
+#define TFADSP_PKT_DATA			448
+#define TFADSP_MAX_BLOB			(64 * 1024)
+
+struct tfa987x {
+	struct device *dev;
+	struct regmap *rmap;
+	struct delayed_work dsp_work;
+	const struct firmware *fw;
+	const char *fw_name;
+	u32 dsp_port;
+	bool dsp_failed;
+};
+
+static unsigned int tfadsp_delay_ms = 20;
+module_param(tfadsp_delay_ms, uint, 0644);
+static bool tfadsp_enable = true;
+module_param(tfadsp_enable, bool, 0644);
+
+/* Append one 24-bit message as sign extended 32-bit words, with its length */
+static int tfadsp_add_msg(u8 *blob, int pos, const u8 *msg, int len)
+{
+	int n = len / 3 * 4, i;
+
+	if (len % 3 || pos + 2 + n > TFADSP_MAX_BLOB)
+		return -EINVAL;
+
+	blob[pos++] = n >> 8;
+	blob[pos++] = n & 0xff;
+	for (i = 0; i < len; i += 3) {
+		u32 w = (msg[i] << 16) | (msg[i + 1] << 8) | msg[i + 2];
+
+		put_unaligned_le32(sign_extend32(w, 23), blob + pos);
+		pos += 4;
+	}
+
+	return pos;
+}
+
+static int tfadsp_build(struct tfa987x *tfa, u8 *blob)
+{
+	const u8 *d = tfa->fw->data;
+	size_t size = tfa->fw->size, off = 12;
+	unsigned int mtp, r25c;
+	u32 count, i, len;
+	u8 re25[9] = { 0x00, 0x81, 0x05 };
+	int pos = 4, cal;
+
+	if (size < 12 || memcmp(d, "TFAD", 4) || get_unaligned_le32(d + 4) != 1)
+		return -EINVAL;
+
+	count = get_unaligned_le32(d + 8);
+	for (i = 0; i < count; i++) {
+		if (off + 4 > size)
+			return -EINVAL;
+		len = get_unaligned_le32(d + off);
+		off += 4;
+		if (off + len > size)
+			return -EINVAL;
+		pos = tfadsp_add_msg(blob, pos, d + off, len);
+		if (pos < 0)
+			return pos;
+		off += ALIGN(len, 4);
+	}
+
+	/* SetRe25: the calibrated value from MTP, zeros make the DSP calibrate */
+	regmap_read(tfa->rmap, TFA987X_MTP0, &mtp);
+	regmap_read(tfa->rmap, TFA987X_R25C, &r25c);
+	cal = (mtp & TFA987X_MTP0_MTPEX_MSK) ? r25c * 65536 / 1000 : 0;
+	for (i = 0; i < 2; i++) {
+		re25[3 + 3 * i] = cal >> 16;
+		re25[4 + 3 * i] = cal >> 8;
+		re25[5 + 3 * i] = cal;
+	}
+	pos = tfadsp_add_msg(blob, pos, re25, sizeof(re25));
+	if (pos < 0)
+		return pos;
+
+	blob[0] = 'm';
+	blob[1] = 'm';
+	blob[2] = (pos - 4) >> 8;
+	blob[3] = (pos - 4) & 0xff;
+
+	return pos;
+}
+
+#ifdef TFA_HAVE_Q6AFE
+/* Packets carry a u16 BE id (1, 2, ..., 0xffff for the last) and size */
+static int tfadsp_send(struct tfa987x *tfa, const u8 *blob, int size)
+{
+	u8 *pkt;
+	int off = 0, id = 1, ret = 0;
+
+	pkt = kmalloc(TFADSP_PKT_DATA + 4, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	while (off < size) {
+		int n = min(size - off, TFADSP_PKT_DATA);
+		/* like the stock driver: only a short tail is marked as last */
+		u16 pid = (n < TFADSP_PKT_DATA) ? 0xffff : id++;
+
+		pkt[0] = pid >> 8;
+		pkt[1] = pid & 0xff;
+		pkt[2] = n >> 8;
+		pkt[3] = n & 0xff;
+		memcpy(pkt + 4, blob + off, n);
+		ret = q6afe_port_set_module_param(tfa->dsp_port,
+						  TFADSP_MODULE_ID,
+						  TFADSP_PARAM_SEND_MSG,
+						  pkt, n + 4);
+		if (ret)
+			break;
+		off += n;
+	}
+
+	kfree(pkt);
+	return ret;
+}
+#else
+static int tfadsp_send(struct tfa987x *tfa, const u8 *blob, int size)
+{
+	return -ENODEV;
+}
+#endif
+
+static void tfadsp_work(struct work_struct *work)
+{
+	struct tfa987x *tfa = container_of(work, struct tfa987x,
+					   dsp_work.work);
+	u8 *blob;
+	int size, ret;
+
+	if (!tfa->fw) {
+		ret = request_firmware(&tfa->fw, tfa->fw_name, tfa->dev);
+		if (ret) {
+			dev_err(tfa->dev, "no TFADSP firmware %s: %d\n",
+				tfa->fw_name, ret);
+			tfa->dsp_failed = true;
+			return;
+		}
+	}
+
+	blob = kvzalloc(TFADSP_MAX_BLOB, GFP_KERNEL);
+	if (!blob)
+		return;
+
+	size = tfadsp_build(tfa, blob);
+	if (size < 0) {
+		dev_err(tfa->dev, "bad TFADSP firmware: %d\n", size);
+		tfa->dsp_failed = true;
+		goto out;
+	}
+
+	ret = tfadsp_send(tfa, blob, size);
+	dev_info(tfa->dev, "TFADSP cold start, %d bytes to port 0x%x: %d\n",
+		 size, tfa->dsp_port, ret);
+out:
+	kvfree(blob);
+}
+
 static int tfa987x_digital_mute(struct snd_soc_dai *codec_dai, int mute, int stream)
 {
 	struct snd_soc_component *component = codec_dai->component;
+	struct tfa987x *tfa = snd_soc_component_get_drvdata(component);
 	int val = mute ? 0 : TFA987X_SYS_CTRL0_AMPE_MSK;
 
 	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+
+	if (tfa->fw_name && !tfa->dsp_failed && tfadsp_enable) {
+		if (mute)
+			cancel_delayed_work(&tfa->dsp_work);
+		else
+			schedule_delayed_work(&tfa->dsp_work,
+					      msecs_to_jiffies(tfadsp_delay_ms));
+	}
 
 	snd_soc_component_update_bits(component, TFA987X_SYS_CTRL0,
 				      TFA987X_SYS_CTRL0_AMPE_MSK, val);
@@ -259,16 +448,44 @@ static bool tfa987x_setup_dcdc(struct device *dev, struct regmap *rmap, u16 rev)
 	return mcc != 0;
 }
 
+static void tfa987x_release(void *data)
+{
+	struct tfa987x *tfa = data;
+
+	cancel_delayed_work_sync(&tfa->dsp_work);
+	release_firmware(tfa->fw);
+}
+
 static int tfa987x_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
+	struct tfa987x *tfa;
 	struct regmap *rmap;
 	unsigned int rev;
 	int ret;
 
+	tfa = devm_kzalloc(dev, sizeof(*tfa), GFP_KERNEL);
+	if (!tfa)
+		return -ENOMEM;
+
 	rmap = devm_regmap_init_i2c(i2c, &tfa987x_regmap_config);
 	if (IS_ERR(rmap))
 		return PTR_ERR(rmap);
+
+	tfa->dev = dev;
+	tfa->rmap = rmap;
+	INIT_DELAYED_WORK(&tfa->dsp_work, tfadsp_work);
+	if (!of_property_read_u32(dev->of_node, "nxp,tfadsp-afe-port",
+				  &tfa->dsp_port) &&
+	    of_property_read_string(dev->of_node, "firmware-name",
+				    &tfa->fw_name))
+		tfa->fw_name = "tfa9872_tfadsp.bin";
+	if (!tfa->dsp_port)
+		tfa->fw_name = NULL;
+	i2c_set_clientdata(i2c, tfa);
+	ret = devm_add_action_or_reset(dev, tfa987x_release, tfa);
+	if (ret)
+		return ret;
 
 	ret = regmap_read(rmap, TFA987X_REV, &rev);
 	if (ret < 0) {
