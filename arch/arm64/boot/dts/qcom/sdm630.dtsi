@@ -1242,6 +1242,44 @@
 			};
 		};
 
+		ipa_bam: dma@14784000 {
+			compatible = "qcom,bam-v1.7.0";
+			reg = <0x14784000 0x26934>;
+			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+			clock-names = "bam_clk";
+			#dma-cells = <1>;
+			qcom,ee = <0>;
+			iommus = <&anoc2_smmu 0x19c0>;
+			status = "disabled";
+		};
+
+		ipa: ipa@147c0000 {
+			compatible = "qcom,msm8953-ipa";
+			reg = <0x147c0000 0x5000>,
+			      <0x147c5000 0x2000>;
+			reg-names = "ipa-reg", "ipa-shared";
+			interrupts = <GIC_SPI 333 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "ipa";
+			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+			clock-names = "core";
+
+			interconnects = <&a2noc MASTER_IPA &bimc SLAVE_EBI>,
+					<&a2noc MASTER_IPA &snoc SLAVE_IMEM>,
+					<&gnoc MASTER_APSS_PROC &snoc SLAVE_IPA>;
+			interconnect-names = "memory",
+					     "imem",
+					     "config";
+
+			dmas = <&ipa_bam 2>, <&ipa_bam 3>, <&ipa_bam 4>, <&ipa_bam 5>,
+			       <&ipa_bam 6>, <&ipa_bam 7>, <&ipa_bam 8>, <&ipa_bam 9>;
+			dma-names = "ap_lan_rx", "cmd_tx", "ap_modem_tx", "ap_modem_rx",
+				    "modem_lan_tx", "modem_cmd_tx", "modem_lan_rx", "modem_ap_rx";
+
+			modem-remoteproc = <&remoteproc_mss>;
+			status = "disabled";
+		};
+
 		remoteproc_mss: remoteproc@4080000 {
 			compatible = "qcom,sdm660-mss-pil";
 			reg = <0x04080000 0x100>, <0x04180000 0x40>;
