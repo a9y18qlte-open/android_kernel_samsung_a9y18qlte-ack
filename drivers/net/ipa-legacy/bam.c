@@ -493,7 +493,8 @@ static void bam_trans_commit_wait(struct ipa_dma_trans *trans)
 {
 	bam_trans_commit(trans, false);
 
-	wait_for_completion(&trans->completion);
+	if (!wait_for_completion_timeout(&trans->completion, msecs_to_jiffies(3000)))
+		dev_err(trans->ipa_dma->dev, "bam_trans_commit_wait TIMED OUT!\n");
 }
 
 /* Initialize the BAM DMA channels
