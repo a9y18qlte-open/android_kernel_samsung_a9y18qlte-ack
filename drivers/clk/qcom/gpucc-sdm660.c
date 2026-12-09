@@ -360,6 +360,8 @@ static int gpucc_sdm660_probe(struct platform_device *pdev)
 		.vco_val = 0x2 << 20,
 		.vco_mask = 0x3 << 20,
 		.main_output_mask = 0x1,
+		.post_div_mask = GENMASK(11, 8),
+		.post_div_val = 0,
 		.l = 0x29,
 		.alpha_hi = 0xaa,
 	};
