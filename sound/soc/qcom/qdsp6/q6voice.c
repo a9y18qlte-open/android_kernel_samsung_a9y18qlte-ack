@@ -51,6 +51,7 @@ struct q6voice_cal_topo_uapi {
 #define Q6VOICE_IOCTL_SET_VOL_STEP	_IOW(Q6VOICE_IOCTL_MAGIC, 2, u32)
 #define Q6VOICE_IOCTL_APPLY_CAL		_IO(Q6VOICE_IOCTL_MAGIC, 3)
 #define Q6VOICE_IOCTL_SET_TOPO		_IOW(Q6VOICE_IOCTL_MAGIC, 4, struct q6voice_cal_topo_uapi)
+#define Q6VOICE_IOCTL_SET_TX_MUTE	_IOW(Q6VOICE_IOCTL_MAGIC, 5, u32)
 
 struct q6voice_cal_entry {
 	void *vaddr;
@@ -80,6 +81,7 @@ static struct {
 	u32 vol_step;
 	u32 tx_topo;
 	u32 rx_topo;
+	bool tx_mute;
 } q6voice_cal = {
 	.vol_step = 0,
 };
@@ -313,10 +315,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto attach_err;
 	}
 
-	q6cvp_mute(cvp, 0, false);
+	q6cvp_mute(cvp, 0, q6voice_cal.tx_mute);
 	q6cvp_mute(cvp, 1, false);
 	if (cvs) {
-		q6cvs_mute(cvs, 0, false);
+		q6cvs_mute(cvs, 0, q6voice_cal.tx_mute);
 		q6cvs_mute(cvs, 1, false);
 	}
 
@@ -755,14 +757,45 @@ static int q6voice_cal_apply(void)
 				if (p->runtime->cal_handles[Q6VOICE_CAL_CVP_VOL])
 					q6cvp_set_vol_step(cvp, q6voice_cal.vol_step);
 				q6mvm_attach(mvm, cvp, true);
-				q6cvp_mute(cvp, 0, false);
+				q6cvp_mute(cvp, 0, q6voice_cal.tx_mute);
 				q6cvp_mute(cvp, 1, false);
 				if (cvs) {
-					q6cvs_mute(cvs, 0, false);
+					q6cvs_mute(cvs, 0, q6voice_cal.tx_mute);
 					q6cvs_mute(cvs, 1, false);
 				}
 				q6mvm_start(mvm, true);
 			}
+		}
+		mutex_unlock(&p->lock);
+	}
+	return 0;
+}
+
+static int q6voice_cal_set_tx_mute(bool mute)
+{
+	struct q6voice *v;
+	enum q6voice_path_type path;
+
+	mutex_lock(&q6voice_cal_lock);
+	q6voice_cal.tx_mute = mute;
+	v = q6voice_cal.voice;
+	mutex_unlock(&q6voice_cal_lock);
+
+	if (!v)
+		return 0;
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; path++) {
+		struct q6voice_path *p = &v->paths[path];
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->started == 3) {
+			struct q6voice_session *cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+			struct q6voice_session *cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+
+			if (cvp)
+				q6cvp_mute(cvp, 0, mute);
+			if (cvs)
+				q6cvs_mute(cvs, 0, mute);
 		}
 		mutex_unlock(&p->lock);
 	}
@@ -783,6 +816,13 @@ static long q6voice_cal_ioctl(struct file *file, unsigned int cmd, unsigned long
 	}
 	case Q6VOICE_IOCTL_APPLY_CAL:
 		return q6voice_cal_apply();
+	case Q6VOICE_IOCTL_SET_TX_MUTE: {
+		u32 mute;
+
+		if (copy_from_user(&mute, (u32 __user *)arg, sizeof(mute)))
+			return -EFAULT;
+		return q6voice_cal_set_tx_mute(mute != 0);
+	}
 	case Q6VOICE_IOCTL_SET_TOPO: {
 		struct q6voice_cal_topo_uapi topo;
 
