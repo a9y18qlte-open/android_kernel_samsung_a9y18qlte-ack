@@ -167,6 +167,22 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
+	if (data->hdr.opcode == 0x00011336) { /* VSS_IMEMORY_RSP_MAP */
+		u32 *payload = data->payload;
+
+		spin_lock_irqsave(&s->lock, flags);
+		if (s->expected_opcode == 0x00011334) {
+			s->map_handle = (data->payload_size >= sizeof(u32)) ? payload[0] : 0;
+			s->result = s->map_handle ? 0 : 1;
+			s->expected_opcode = 0;
+			spin_unlock_irqrestore(&s->lock, flags);
+			wake_up(&s->wait);
+			return;
+		}
+		spin_unlock_irqrestore(&s->lock, flags);
+		return;
+	}
+
 	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
 		return; /* Not handled here */
 

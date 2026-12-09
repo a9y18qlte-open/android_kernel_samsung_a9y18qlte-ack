@@ -136,6 +136,68 @@ int q6mvm_start(struct q6voice_session *mvm, bool state)
 }
 EXPORT_SYMBOL_GPL(q6mvm_start);
 
+#define VSS_IMEMORY_CMD_MAP_PHYSICAL		0x00011334
+#define VSS_IMEMORY_CMD_UNMAP			0x00011337
+
+struct vss_imemory_table_descriptor {
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
+
+struct vss_imemory_cmd_map_physical {
+	struct apr_hdr hdr;
+	struct vss_imemory_table_descriptor table_descriptor;
+	u8 is_cached;
+	u16 cache_line_size;
+	u32 access_mask;
+	u32 page_align;
+	u8 min_data_width;
+	u8 max_data_width;
+} __packed;
+
+struct vss_imemory_cmd_unmap {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+} __packed;
+
+int q6mvm_map_physical(struct q6voice_session *mvm, phys_addr_t table_paddr,
+		       u32 table_size, u32 *mem_handle)
+{
+	struct vss_imemory_cmd_map_physical cmd;
+	int ret;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IMEMORY_CMD_MAP_PHYSICAL;
+	cmd.table_descriptor.mem_address_lsw = lower_32_bits(table_paddr);
+	cmd.table_descriptor.mem_address_msw = upper_32_bits(table_paddr);
+	cmd.table_descriptor.mem_size = table_size;
+	cmd.is_cached = 1;
+	cmd.cache_line_size = 128;
+	cmd.access_mask = 3;
+	cmd.page_align = 4096;
+	cmd.min_data_width = 8;
+	cmd.max_data_width = 64;
+
+	ret = q6voice_common_send(mvm, &cmd.hdr);
+	if (!ret && mem_handle)
+		*mem_handle = mvm->map_handle;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6mvm_map_physical);
+
+int q6mvm_unmap(struct q6voice_session *mvm, u32 mem_handle)
+{
+	struct vss_imemory_cmd_unmap cmd;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IMEMORY_CMD_UNMAP;
+	cmd.mem_handle = mem_handle;
+
+	return q6voice_common_send(mvm, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6mvm_unmap);
+
 static int q6mvm_probe(struct apr_device *adev)
 {
 	int ret;
