@@ -19,6 +19,7 @@
 
 struct q6afe_dai_priv_data {
 	uint32_t sd_line_mask;
+	uint32_t topology_id;
 	uint32_t sync_mode;
 	uint32_t sync_src;
 	uint32_t data_out_enable;
@@ -438,6 +439,8 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
+	q6afe_port_set_topology(dai_data->port[dai->id],
+				dai_data->priv[dai->id].topology_id);
 	rc = q6afe_port_start(dai_data->port[dai->id]);
 	if (rc < 0) {
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
@@ -1085,6 +1088,9 @@ static void of_q6afe_parse_dai_data(struct device *dev,
 			dev_err(dev, "valid dai id not found:%d\n", ret);
 			continue;
 		}
+
+		of_property_read_u32(node, "qcom,afe-topology",
+				     &data->priv[id].topology_id);
 
 		switch (id) {
 		/* MI2S specific properties */
