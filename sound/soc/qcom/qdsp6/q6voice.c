@@ -75,7 +75,7 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 static int q6voice_path_start(struct q6voice_path *p)
 {
 	struct device *dev = p->v->dev;
-	struct q6voice_session *mvm, *cvp;
+	struct q6voice_session *mvm, *cvs, *cvp;
 	int ret;
 
 	dev_dbg(dev, "start path %d\n", p->type);
@@ -86,6 +86,17 @@ static int q6voice_path_start(struct q6voice_path *p)
 		if (IS_ERR(mvm))
 			return PTR_ERR(mvm);
 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
+	}
+
+	cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	if (!cvs) {
+		cvs = q6cvs_session_create(p->type);
+		if (IS_ERR(cvs)) {
+			dev_err(dev, "q6cvs_session_create failed: %ld\n", PTR_ERR(cvs));
+			cvs = NULL;
+		} else {
+			p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+		}
 	}
 
 	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
@@ -117,6 +128,13 @@ static int q6voice_path_start(struct q6voice_path *p)
 	if (ret) {
 		dev_err(dev, "failed to attach cvp to mvm: %d\n", ret);
 		goto attach_err;
+	}
+
+	q6cvp_mute(cvp, 0, false);
+	q6cvp_mute(cvp, 1, false);
+	if (cvs) {
+		q6cvs_mute(cvs, 0, false);
+		q6cvs_mute(cvs, 1, false);
 	}
 
 	ret = q6mvm_start(mvm, true);

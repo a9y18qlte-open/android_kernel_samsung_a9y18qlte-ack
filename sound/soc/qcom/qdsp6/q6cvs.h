@@ -6,4 +6,7 @@
 
 struct q6voice_session;
 
+struct q6voice_session *q6cvs_session_create(enum q6voice_path_type path);
+int q6cvs_mute(struct q6voice_session *cvs, u16 direction, bool mute);
+
 #endif /*_Q6_CVS_H */

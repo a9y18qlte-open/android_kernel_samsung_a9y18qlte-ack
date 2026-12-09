@@ -335,6 +335,51 @@ int q6cvp_enable(struct q6voice_session *cvp, bool state)
 }
 EXPORT_SYMBOL_GPL(q6cvp_enable);
 
+#define VSS_IVOLUME_CMD_MUTE_V2		0x0001138B
+#define VSS_IVOLUME_CMD_SET_STEP	0x000112C2
+
+struct vss_cvp_cmd_mute_v2 {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
+struct vss_cvp_cmd_set_step {
+	struct apr_hdr hdr;
+	u16 direction;
+	u32 value;
+	u16 ramp_duration_ms;
+} __packed;
+
+int q6cvp_mute(struct q6voice_session *cvp, u16 direction, bool mute)
+{
+	struct vss_cvp_cmd_mute_v2 cmd = { 0 };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2;
+	cmd.direction = direction;
+	cmd.mute_flag = mute ? 1 : 0;
+	cmd.ramp_duration_ms = 0;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_mute);
+
+int q6cvp_set_vol_step(struct q6voice_session *cvp, u32 value)
+{
+	struct vss_cvp_cmd_set_step cmd = { 0 };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_SET_STEP;
+	cmd.direction = 1; /* VSS_IVOLUME_DIRECTION_RX */
+	cmd.value = value;
+	cmd.ramp_duration_ms = 20;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_vol_step);
+
 static int q6cvp_probe(struct apr_device *adev)
 {
 	return q6voice_common_probe(adev, Q6VOICE_SERVICE_CVP);
