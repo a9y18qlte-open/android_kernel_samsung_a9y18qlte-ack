@@ -28,6 +28,7 @@ struct q6voice_session {
 	spinlock_t lock;
 	u32 expected_opcode;
 	u32 result;
+	u32 map_handle;
 };
 
 int q6voice_common_probe(struct apr_device *adev, enum q6voice_service_type type);
