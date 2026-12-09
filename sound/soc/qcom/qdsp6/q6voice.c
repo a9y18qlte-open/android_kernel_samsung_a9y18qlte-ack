@@ -13,6 +13,7 @@
 #include "q6mvm.h"
 #include "q6voice-common.h"
 
+#define VSS_IVOCPROC_TOPOLOGY_ID_NONE			0x00010F70
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
 
@@ -34,6 +35,7 @@ struct q6voice_path {
 
 struct q6voice {
 	struct device *dev;
+	bool cvd_v2_2;
 	bool cvd_v2_3;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
@@ -47,7 +49,8 @@ static inline struct q6voice_session *session_create(enum q6voice_path_type type
 
 static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 						 int tx_port, int rx_port,
-						 u32 tx_topo, u32 rx_topo)
+						 u32 tx_topo, u32 rx_topo,
+						 bool send_media_format)
 {
 	struct q6voice_session *cvp;
 
@@ -55,11 +58,14 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	if (cvp == NULL)
 		return NULL;
 
-	q6cvp_send_channel_info(cvp, false);
-	q6cvp_send_channel_info(cvp, true);
-
-	q6cvp_send_media_format(cvp, rx_port, false);
-	q6cvp_send_media_format(cvp, tx_port, true);
+	if (send_media_format) {
+		q6cvp_send_channel_info(cvp, false);
+		q6cvp_send_channel_info(cvp, true);
+		q6cvp_send_media_format(cvp, rx_port, false);
+		q6cvp_send_media_format(cvp, tx_port, true);
+	} else {
+		q6cvp_send_dev_channels(cvp, 2, 1);
+	}
 
 	q6cvp_topology_commit(cvp);
 
@@ -84,11 +90,12 @@ static int q6voice_path_start(struct q6voice_path *p)
 
 	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
 	if (!cvp) {
-		if (p->v->cvd_v2_3)
+		if (p->v->cvd_v2_3 || p->v->cvd_v2_2)
 			cvp = session_create_v3(p->type,
 						q6afe_get_port_id(p->tx_port),
 						q6afe_get_port_id(p->rx_port),
-						p->tx_topo, p->rx_topo);
+						p->tx_topo, p->rx_topo,
+						p->v->cvd_v2_3);
 		else
 			cvp = session_create(p->type,
 					     q6afe_get_port_id(p->tx_port),
@@ -249,7 +256,7 @@ static void q6voice_free(void *data)
 	}
 }
 
-struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
+struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_2, bool cvd_v2_3)
 {
 	struct q6voice *v;
 	enum q6voice_path_type path;
@@ -260,6 +267,7 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 		return ERR_PTR(-ENOMEM);
 
 	v->dev = dev;
+	v->cvd_v2_2 = cvd_v2_2;
 	v->cvd_v2_3 = cvd_v2_3;
 
 	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
@@ -267,8 +275,8 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 
 		p->v = v;
 		p->type = path;
-		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
-		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
+		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
+		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_NONE;
 		mutex_init(&p->lock);
 	}
 

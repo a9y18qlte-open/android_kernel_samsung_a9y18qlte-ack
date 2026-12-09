@@ -14,6 +14,7 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 						u32 tx_topo, u32 rx_topo);
 int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx);
 int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx);
+int q6cvp_send_dev_channels(struct q6voice_session *cvp, u16 tx_ch, u16 rx_ch);
 int q6cvp_topology_commit(struct q6voice_session *cvp);
 int q6cvp_enable(struct q6voice_session *cvp, bool enable);
 
