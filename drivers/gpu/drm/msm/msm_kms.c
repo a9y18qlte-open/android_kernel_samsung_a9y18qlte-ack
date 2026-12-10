@@ -347,6 +347,12 @@ int msm_kms_pm_prepare(struct device *dev)
 	if (!priv || !priv->kms)
 		return 0;
 
+	if (priv->doze_active) {
+		priv->pm_suspend_skipped = true;
+		return 0;
+	}
+
+	priv->pm_suspend_skipped = false;
 	return drm_mode_config_helper_suspend(ddev);
 }
 
@@ -357,6 +363,11 @@ void msm_kms_pm_complete(struct device *dev)
 
 	if (!priv || !priv->kms)
 		return;
+
+	if (priv->pm_suspend_skipped) {
+		priv->pm_suspend_skipped = false;
+		return;
+	}
 
 	drm_mode_config_helper_resume(ddev);
 }
