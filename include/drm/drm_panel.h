@@ -153,6 +153,14 @@ struct drm_panel_funcs {
 	 * This function is optional.
 	 */
 	int (*set_doze)(struct drm_panel *panel, bool doze);
+
+	/**
+	 * @display_on:
+	 *
+	 * Turn on display emission after the first frame has been written
+	 * to panel GRAM. Optional.
+	 */
+	int (*display_on)(struct drm_panel *panel);
 };
 
 struct drm_panel_follower_funcs {
@@ -352,6 +360,14 @@ static inline int drm_panel_set_doze(struct drm_panel *panel, bool doze)
 		return 0;
 
 	return panel->funcs->set_doze(panel, doze);
+}
+
+static inline int drm_panel_display_on(struct drm_panel *panel)
+{
+	if (!panel || !panel->funcs || !panel->funcs->display_on)
+		return 0;
+
+	return panel->funcs->display_on(panel);
 }
 
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)

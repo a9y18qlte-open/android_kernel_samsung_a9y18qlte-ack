@@ -425,6 +425,11 @@ static int ams628rf01_prepare(struct drm_panel *panel)
 
 static int ams628rf01_enable(struct drm_panel *panel)
 {
+	return 0;
+}
+
+static int ams628rf01_display_on(struct drm_panel *panel)
+{
 	struct ams628rf01 *ctx = to_ams628rf01(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
@@ -554,6 +559,7 @@ static const struct drm_panel_funcs ams628rf01_panel_funcs = {
 	.unprepare = ams628rf01_unprepare,
 	.get_modes = ams628rf01_get_modes,
 	.set_doze = ams628rf01_set_doze,
+	.display_on = ams628rf01_display_on,
 };
 
 static int ams628rf01_probe(struct mipi_dsi_device *dsi)

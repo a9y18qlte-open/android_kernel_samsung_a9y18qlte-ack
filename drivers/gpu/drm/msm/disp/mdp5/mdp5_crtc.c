@@ -55,6 +55,8 @@ struct mdp5_crtc {
 
 	bool lm_cursor_enabled;
 	bool event_vblank_ref;
+	bool wait_disp_on;
+	bool pp_done_seen;
 	struct drm_property *doze_property;
 
 	struct {
@@ -89,6 +91,7 @@ static void request_pending(struct drm_crtc *crtc, uint32_t pending)
 static void request_pp_done_pending(struct drm_crtc *crtc)
 {
 	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
+	mdp5_crtc->pp_done_seen = false;
 	reinit_completion(&mdp5_crtc->pp_completion);
 }
 
@@ -538,6 +541,26 @@ static void mdp5_crtc_update_doze(struct drm_crtc *crtc, bool doze)
 		drm_panel_set_doze(panel, doze);
 }
 
+bool mdp5_crtc_wait_disp_on(struct drm_crtc *crtc)
+{
+	return to_mdp5_crtc(crtc)->wait_disp_on && crtc->state->plane_mask;
+}
+
+void mdp5_crtc_complete_disp_on(struct drm_crtc *crtc)
+{
+	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
+	struct drm_panel *panel;
+
+	if (!mdp5_crtc->wait_disp_on || !mdp5_crtc->pp_done_seen ||
+	    !crtc->state->plane_mask)
+		return;
+
+	mdp5_crtc->wait_disp_on = false;
+	panel = mdp5_crtc_find_panel(crtc);
+	if (panel)
+		drm_panel_display_on(panel);
+}
+
 static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
@@ -576,6 +599,8 @@ static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
 
 		priv->doze_active = false;
 	}
+	mdp5_crtc->wait_disp_on = false;
+	mdp5_crtc->pp_done_seen = false;
 	mdp5_crtc->enabled = false;
 }
 
@@ -637,6 +662,8 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 		mdp_irq_register(&mdp5_kms->base, &mdp5_crtc->pp_done);
 
 	mdp5_crtc->enabled = true;
+	mdp5_crtc->pp_done_seen = false;
+	mdp5_crtc->wait_disp_on = mdp5_cstate->cmd_mode;
 
 	if (mdp5_cstate->doze)
 		mdp5_crtc_update_doze(crtc, true);
@@ -1325,6 +1352,7 @@ static void mdp5_crtc_pp_done_irq(struct mdp_irq *irq, uint32_t irqstatus)
 	struct mdp5_crtc *mdp5_crtc = container_of(irq, struct mdp5_crtc,
 								pp_done);
 
+	mdp5_crtc->pp_done_seen = true;
 	complete_all(&mdp5_crtc->pp_completion);
 }
 

@@ -192,7 +192,8 @@ static bool mdp5_defer_wait_flush(struct msm_kms *kms, unsigned crtc_mask)
 
 	for_each_crtc_mask(mdp5_kms->dev, crtc, crtc_mask)
 		if (!crtc->state->active ||
-		    !to_mdp5_crtc_state(crtc->state)->cmd_mode)
+		    !to_mdp5_crtc_state(crtc->state)->cmd_mode ||
+		    mdp5_crtc_wait_disp_on(crtc))
 			return false;
 
 	return true;
@@ -202,6 +203,10 @@ static void mdp5_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 {
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
 	struct mdp5_global_state *global_state;
+	struct drm_crtc *crtc;
+
+	for_each_crtc_mask(mdp5_kms->dev, crtc, crtc_mask)
+		mdp5_crtc_complete_disp_on(crtc);
 
 	global_state = mdp5_get_existing_global_state(mdp5_kms);
 
