@@ -1268,6 +1268,7 @@ struct dwc3 {
 	u32			current_otg_role;
 	u32			desired_otg_role;
 	bool			otg_restart_host;
+	struct wakeup_source	*gadget_ws;
 	u32			u1u2;
 	u32			maximum_speed;
 	u32			gadget_max_speed;
