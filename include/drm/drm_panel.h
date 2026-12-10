@@ -144,6 +144,15 @@ struct drm_panel_funcs {
 	 * Allows panels to create panels-specific debugfs files.
 	 */
 	void (*debugfs_init)(struct drm_panel *panel, struct dentry *root);
+
+	/**
+	 * @set_doze:
+	 *
+	 * Switch panel between normal mode and low-power Doze/AOD mode.
+	 *
+	 * This function is optional.
+	 */
+	int (*set_doze)(struct drm_panel *panel, bool doze);
 };
 
 struct drm_panel_follower_funcs {
@@ -337,6 +346,13 @@ void drm_panel_enable(struct drm_panel *panel);
 void drm_panel_disable(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
+static inline int drm_panel_set_doze(struct drm_panel *panel, bool doze)
+{
+	if (!panel || !panel->funcs || !panel->funcs->set_doze)
+		return 0;
+
+	return panel->funcs->set_doze(panel, doze);
+}
 
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 struct drm_panel *of_drm_find_panel(const struct device_node *np);

@@ -9,11 +9,13 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -53,6 +55,7 @@ struct mdp5_crtc {
 
 	bool lm_cursor_enabled;
 	bool event_vblank_ref;
+	struct drm_property *doze_property;
 
 	struct {
 		/* protect REG_MDP5_LM_CURSOR* registers and cursor scanout_bo*/
@@ -492,6 +495,49 @@ static u32 mdp5_crtc_get_vblank_counter(struct drm_crtc *crtc)
 	return mdp5_encoder_get_framecount(encoder);
 }
 
+static struct drm_panel *mdp5_crtc_find_panel(struct drm_crtc *crtc)
+{
+	struct drm_device *dev = crtc->dev;
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *conn;
+	struct drm_panel *found = NULL;
+
+	drm_connector_list_iter_begin(dev, &conn_iter);
+	drm_for_each_connector_iter(conn, &conn_iter) {
+		if (conn->state && conn->state->crtc == crtc &&
+		    conn->state->best_encoder) {
+			struct drm_bridge *bridge;
+
+			drm_for_each_bridge_in_chain(conn->state->best_encoder,
+						     bridge) {
+				if (bridge->of_node) {
+					struct drm_panel *panel =
+						of_drm_find_panel(bridge->of_node);
+					if (!IS_ERR(panel)) {
+						found = panel;
+						break;
+					}
+				}
+			}
+			if (found)
+				break;
+		}
+	}
+	drm_connector_list_iter_end(&conn_iter);
+
+	return found;
+}
+
+static void mdp5_crtc_update_doze(struct drm_crtc *crtc, bool doze)
+{
+	struct msm_drm_private *priv = crtc->dev->dev_private;
+	struct drm_panel *panel = mdp5_crtc_find_panel(crtc);
+
+	priv->doze_active = doze;
+	if (panel)
+		drm_panel_set_doze(panel, doze);
+}
+
 static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
 				     struct drm_atomic_state *state)
 {
@@ -509,8 +555,10 @@ static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
 	/* Disable/save vblank irq handling before power is disabled */
 	drm_crtc_vblank_off(crtc);
 
-	if (mdp5_cstate->cmd_mode)
+	if (mdp5_cstate->cmd_mode) {
 		mdp_irq_unregister(&mdp5_kms->base, &mdp5_crtc->pp_done);
+		complete_all(&mdp5_crtc->pp_completion);
+	}
 
 	mdp_irq_unregister(&mdp5_kms->base, &mdp5_crtc->err);
 	pm_runtime_put_sync(dev);
@@ -523,6 +571,11 @@ static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&mdp5_kms->dev->event_lock, flags);
 	}
 
+	if (mdp5_kms->dev->dev_private) {
+		struct msm_drm_private *priv = mdp5_kms->dev->dev_private;
+
+		priv->doze_active = false;
+	}
 	mdp5_crtc->enabled = false;
 }
 
@@ -584,6 +637,9 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 		mdp_irq_register(&mdp5_kms->base, &mdp5_crtc->pp_done);
 
 	mdp5_crtc->enabled = true;
+
+	if (mdp5_cstate->doze)
+		mdp5_crtc_update_doze(crtc, true);
 }
 
 static int mdp5_crtc_setup_pipeline(struct drm_crtc *crtc,
@@ -805,10 +861,30 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
 	struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(crtc->state);
+	struct drm_crtc_state *old_crtc_state =
+		drm_atomic_get_old_crtc_state(state, crtc);
 	struct drm_device *dev = crtc->dev;
 	unsigned long flags;
 
+	if (old_crtc_state &&
+	    to_mdp5_crtc_state(old_crtc_state)->doze != mdp5_cstate->doze)
+		mdp5_crtc_update_doze(crtc, mdp5_cstate->doze);
+
 	DBG("%s: event: %p", crtc->name, crtc->state->event);
+
+	/*
+	 * If no CTL has been allocated in mdp5_crtc_atomic_check(),
+	 * or the CRTC is disabled, nothing else needs to be done.
+	 */
+	if (unlikely(!mdp5_cstate->ctl || !mdp5_crtc->enabled)) {
+		if (crtc->state->event) {
+			spin_lock_irqsave(&dev->event_lock, flags);
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+			crtc->state->event = NULL;
+			spin_unlock_irqrestore(&dev->event_lock, flags);
+		}
+		return;
+	}
 
 	WARN_ON(mdp5_crtc->event);
 
@@ -818,15 +894,6 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
 	mdp5_crtc->event_vblank_ref = mdp5_crtc->event &&
 				      !drm_crtc_vblank_get(crtc);
 	spin_unlock_irqrestore(&dev->event_lock, flags);
-
-	/*
-	 * If no CTL has been allocated in mdp5_crtc_atomic_check(),
-	 * it means we are trying to flush a CRTC whose state is disabled:
-	 * nothing else needs to be done.
-	 */
-	/* XXX: Can this happen now ? */
-	if (unlikely(!mdp5_cstate->ctl))
-		return;
 
 	blend_setup(crtc);
 
@@ -1109,6 +1176,39 @@ mdp5_crtc_atomic_print_state(struct drm_printer *p,
 			   pipeline->r_mixer->name : "(null)");
 
 	drm_printf(p, "\tcmd_mode=%d\n", mdp5_cstate->cmd_mode);
+	drm_printf(p, "\tdoze=%d\n", mdp5_cstate->doze);
+}
+
+static int mdp5_crtc_atomic_set_property(struct drm_crtc *crtc,
+					 struct drm_crtc_state *state,
+					 struct drm_property *property,
+					 uint64_t val)
+{
+	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
+	struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(state);
+
+	if (property == mdp5_crtc->doze_property) {
+		mdp5_cstate->doze = !!val;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int mdp5_crtc_atomic_get_property(struct drm_crtc *crtc,
+					 const struct drm_crtc_state *state,
+					 struct drm_property *property,
+					 uint64_t *val)
+{
+	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
+	const struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(state);
+
+	if (property == mdp5_crtc->doze_property) {
+		*val = mdp5_cstate->doze ? 1 : 0;
+		return 0;
+	}
+
+	return -EINVAL;
 }
 
 static struct drm_crtc_state *
@@ -1158,6 +1258,8 @@ static const struct drm_crtc_funcs mdp5_crtc_no_lm_cursor_funcs = {
 	.reset = mdp5_crtc_reset,
 	.atomic_duplicate_state = mdp5_crtc_duplicate_state,
 	.atomic_destroy_state = mdp5_crtc_destroy_state,
+	.atomic_set_property = mdp5_crtc_atomic_set_property,
+	.atomic_get_property = mdp5_crtc_atomic_get_property,
 	.atomic_print_state = mdp5_crtc_atomic_print_state,
 	.get_vblank_counter = mdp5_crtc_get_vblank_counter,
 	.enable_vblank  = msm_crtc_enable_vblank,
@@ -1173,6 +1275,8 @@ static const struct drm_crtc_funcs mdp5_crtc_funcs = {
 	.atomic_destroy_state = mdp5_crtc_destroy_state,
 	.cursor_set = mdp5_crtc_cursor_set,
 	.cursor_move = mdp5_crtc_cursor_move,
+	.atomic_set_property = mdp5_crtc_atomic_set_property,
+	.atomic_get_property = mdp5_crtc_atomic_get_property,
 	.atomic_print_state = mdp5_crtc_atomic_print_state,
 	.get_vblank_counter = mdp5_crtc_get_vblank_counter,
 	.enable_vblank  = msm_crtc_enable_vblank,
@@ -1230,6 +1334,9 @@ static void mdp5_crtc_wait_for_pp_done(struct drm_crtc *crtc)
 	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
 	struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(crtc->state);
 	int ret;
+
+	if (!mdp5_crtc->enabled)
+		return;
 
 	ret = wait_for_completion_timeout(&mdp5_crtc->pp_completion,
 						msecs_to_jiffies(50));
@@ -1364,6 +1471,11 @@ struct drm_crtc *mdp5_crtc_init(struct drm_device *dev,
 		return ERR_PTR(ret);
 
 	drm_crtc_helper_add(crtc, &mdp5_crtc_helper_funcs);
+
+	mdp5_crtc->doze_property = drm_property_create_bool(dev, 0, "DOZE");
+	if (mdp5_crtc->doze_property)
+		drm_object_attach_property(&crtc->base,
+					   mdp5_crtc->doze_property, 0);
 
 	return crtc;
 }

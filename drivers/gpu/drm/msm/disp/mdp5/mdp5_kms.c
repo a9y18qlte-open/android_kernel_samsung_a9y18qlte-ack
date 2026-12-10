@@ -251,6 +251,9 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
 {
 	DBG("");
 
+	if (mdp5_kms->enable_count == 1)
+		mdp5_write(mdp5_kms, REG_MDP5_INTR_CLEAR, 0xffffffff);
+
 	mdp5_kms->enable_count--;
 	WARN_ON(mdp5_kms->enable_count < 0);
 
