@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/list.h>
@@ -29,6 +30,23 @@
 
 #define DWC3_ALIGN_FRAME(d, n)	(((d)->frame_number + ((d)->interval * (n))) \
 					& ~((d)->interval - 1))
+
+static void dwc3_gadget_set_connected(struct dwc3 *dwc, bool connected)
+{
+	if (dwc->connected == connected)
+		return;
+
+	dwc->connected = connected;
+	if (!dwc->gadget_ws)
+		return;
+
+	if (connected) {
+		__pm_stay_awake(dwc->gadget_ws);
+	} else {
+		__pm_relax(dwc->gadget_ws);
+		pm_wakeup_ws_event(dwc->gadget_ws, 2000, false);
+	}
+}
 
 /**
  * dwc3_gadget_set_test_mode - enables usb2 test modes
@@ -2735,7 +2753,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 		return 0;
 	}
 
-	dwc->connected = false;
+	dwc3_gadget_set_connected(dwc, false);
 
 	/*
 	 * Attempt to end pending SETUP status phase, and not wait for the
@@ -4154,7 +4172,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	reg &= ~DWC3_DCTL_INITU2ENA;
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
-	dwc->connected = false;
+	dwc3_gadget_set_connected(dwc, false);
 
 	dwc3_disconnect_gadget(dwc);
 
@@ -4191,7 +4209,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 * storage, we will need to rely on the call to stop active
 	 * transfers here, and avoid allowing of request queuing.
 	 */
-	dwc->connected = false;
+	dwc3_gadget_set_connected(dwc, false);
 
 	/*
 	 * WORKAROUND: DWC3 revisions <1.88a have an issue which
@@ -4240,7 +4258,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 * transfers."
 	 */
 	dwc3_stop_active_transfers(dwc);
-	dwc->connected = true;
+	dwc3_gadget_set_connected(dwc, true);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4946,6 +4964,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	if (dwc->sys_wakeup)
 		device_wakeup_disable(dwc->sysdev);
 
+	dwc->gadget_ws = wakeup_source_register(dwc->dev, "dwc3-gadget");
+
 	return 0;
 
 err5:
@@ -4978,6 +4998,9 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 
 	cancel_work_sync(&dwc->err_recovery_work);
 	mutex_destroy(&dwc->connect_mutex);
+	wakeup_source_unregister(dwc->gadget_ws);
+	dwc->gadget_ws = NULL;
+
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
 	dwc3_gadget_free_endpoints(dwc);
