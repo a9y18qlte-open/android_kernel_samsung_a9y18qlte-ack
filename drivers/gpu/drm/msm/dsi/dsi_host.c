@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -878,6 +879,11 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	if (!(flags & MIPI_DSI_MODE_NO_EOT_PACKET))
 		data |= DSI_EOT_PACKET_CTRL_TX_EOT_APPEND;
 	dsi_write(msm_host, REG_DSI_EOT_PACKET_CTRL, data);
+
+	/* timer resolution = 8 esc clk, HS TX timeout = 0xfd08 */
+	dsi_write(msm_host, REG_DSI_HS_TIMER_CTRL,
+		  DSI_HS_TIMER_CTRL_TIMER_RESOLUTION(3) |
+		  DSI_HS_TIMER_CTRL_HS_TX_TO(0xfd08));
 
 	/* allow only ack-err-status to generate interrupt */
 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
@@ -2146,6 +2152,20 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
+
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	    msm_host->power_on && msm_host->enabled) {
+		u32 status0;
+		int ret;
+
+		ret = readl_poll_timeout(msm_host->ctrl_base + REG_DSI_STATUS0,
+					 status0,
+					 !(status0 & DSI_STATUS0_CMD_MODE_MDP_BUSY),
+					 500, 50000);
+		if (ret)
+			dev_warn(&msm_host->pdev->dev,
+				 "wait for cmd mdp idle timed out\n");
+	}
 
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
 		dsi_set_tx_power_mode(0, msm_host);
