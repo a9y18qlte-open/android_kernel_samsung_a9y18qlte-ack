@@ -67,11 +67,6 @@ static const struct ipa_dma_endpoint_data ipa_endpoint_data[] = {
 		.endpoint	= {
 			.config	= {
 				.qmap		= true,
-				.status_enable	= true,
-				.tx = {
-					.status_endpoint =
-						IPA_ENDPOINT_AP_LAN_RX,
-				},
 			},
 		},
 	},
@@ -91,7 +86,7 @@ static const struct ipa_dma_endpoint_data ipa_endpoint_data[] = {
 				.aggregation	= true,
 				.qmap		= true,
 				.rx = {
-					.buffer_size	= 2048,
+					.buffer_size	= 16384,
 					.aggr_time_limit = 500,
 					.aggr_close_eof	= true,
 				},

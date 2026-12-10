@@ -45,21 +45,21 @@ enum pipeline_clear_options {
 /* IPA_CMD_IP_V{4,6}_{FILTER,ROUTING}_INIT */
 
 struct ipa_cmd_hw_ip_fltrt_init {
-	__le64 hash_rules_addr;
-	__le64 flags;
+	__le32 rules_addr;
+	__le32 flags;
 };
 
 /* Field masks for ipa_cmd_hw_ip_fltrt_init structure fields */
-#define IP_IPV4_FLTRT_FLAGS_SIZE_FMASK		GENMASK_ULL(11, 0)
-#define IP_IPV4_FLTRT_FLAGS_ADDR_FMASK		GENMASK_ULL(27, 12)
-#define IP_IPV6_FLTRT_FLAGS_SIZE_FMASK		GENMASK_ULL(15, 0)
-#define IP_IPV6_FLTRT_FLAGS_ADDR_FMASK		GENMASK_ULL(31, 16)
+#define IP_IPV4_FLTRT_FLAGS_SIZE_FMASK		GENMASK(11, 0)
+#define IP_IPV4_FLTRT_FLAGS_ADDR_FMASK		GENMASK(27, 12)
+#define IP_IPV6_FLTRT_FLAGS_SIZE_FMASK		GENMASK(15, 0)
+#define IP_IPV6_FLTRT_FLAGS_ADDR_FMASK		GENMASK(31, 16)
 
 
 /* IPA_CMD_HDR_INIT_LOCAL */
 
 struct ipa_cmd_hw_hdr_init_local {
-	__le64 hdr_table_addr;
+	__le32 hdr_table_addr;
 	__le32 flags;
 };
 
@@ -319,6 +319,7 @@ void ipa_cmd_table_init_add(struct ipa_dma_trans *trans,
 	payload = &cmd_payload->table_init;
 
 	/* Fill in all offsets and sizes */
+	payload->rules_addr = cpu_to_le32(addr);
 	payload->flags = cpu_to_le32(val);
 
 	ipa_dma_trans_cmd_add(trans, payload, sizeof(*payload), payload_addr,
