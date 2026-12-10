@@ -191,6 +191,13 @@ struct drm_panel_follower_funcs {
 	 * Called before the panel and the backlight are disabled.
 	 */
 	int (*panel_disabling)(struct drm_panel_follower *follower);
+
+	/**
+	 * @panel_set_doze:
+	 *
+	 * Called when the panel switches between normal mode and Doze/AOD mode.
+	 */
+	int (*panel_set_doze)(struct drm_panel_follower *follower, bool doze);
 };
 
 struct drm_panel_follower {
@@ -351,13 +358,7 @@ void drm_panel_enable(struct drm_panel *panel);
 void drm_panel_disable(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
-static inline int drm_panel_set_doze(struct drm_panel *panel, bool doze)
-{
-	if (!panel || !panel->funcs || !panel->funcs->set_doze)
-		return 0;
-
-	return panel->funcs->set_doze(panel, doze);
-}
+int drm_panel_set_doze(struct drm_panel *panel, bool doze);
 
 static inline int drm_panel_display_on(struct drm_panel *panel)
 {
