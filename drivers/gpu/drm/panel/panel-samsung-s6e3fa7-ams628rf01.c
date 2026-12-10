@@ -41,6 +41,7 @@ struct ams628rf01 {
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	u8 level;
+	bool doze;
 	bool otp_read;
 	u8 elvss_otp;
 	u8 irc_otp[2];
@@ -437,6 +438,7 @@ static int ams628rf01_disable(struct drm_panel *panel)
 	struct ams628rf01 *ctx = to_ams628rf01(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	ctx->doze = false;
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
@@ -448,10 +450,47 @@ static int ams628rf01_unprepare(struct drm_panel *panel)
 {
 	struct ams628rf01 *ctx = to_ams628rf01(panel);
 
+	ctx->doze = false;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ams628rf01_supplies), ctx->supplies);
 
 	return 0;
+}
+
+static int ams628rf01_set_doze(struct drm_panel *panel, bool doze)
+{
+	struct ams628rf01 *ctx = to_ams628rf01(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	if (ctx->doze == doze)
+		return 0;
+
+	ctx->doze = doze;
+	if (!ctx->panel.prepared || !ctx->panel.enabled)
+		return 0;
+
+	ams628rf01_test_key_on(&dsi_ctx);
+	if (doze) {
+		/* S6E3FA7 HLPM 2nit on sequence from stock 4.19 dtsi */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb1, 0x08, 0x97);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+		mipi_dsi_msleep(&dsi_ctx, 17);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x8c, 0x08, 0x10, 0x7d);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x03);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+		mipi_dsi_msleep(&dsi_ctx, 1);
+	} else {
+		/* S6E3FA7 HLPM off sequence + restore normal brightness */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x8c, 0x88, 0x7d);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+		mipi_dsi_msleep(&dsi_ctx, 34);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x00);
+		ams628rf01_write_level(ctx, &dsi_ctx, ctx->level);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+	}
+	ams628rf01_test_key_off(&dsi_ctx);
+
+	return dsi_ctx.accum_err;
 }
 
 static int ams628rf01_bl_update_status(struct backlight_device *bl)
@@ -463,6 +502,17 @@ static int ams628rf01_bl_update_status(struct backlight_device *bl)
 
 	if (!ctx->panel.prepared || !ctx->panel.enabled)
 		return 0;
+
+	if (ctx->doze) {
+		ams628rf01_test_key_on(&dsi_ctx);
+		if (ctx->level <= 5)
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x03);
+		else
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x02);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+		ams628rf01_test_key_off(&dsi_ctx);
+		return dsi_ctx.accum_err;
+	}
 
 	ams628rf01_test_key_on(&dsi_ctx);
 	ams628rf01_write_level(ctx, &dsi_ctx, ctx->level);
@@ -503,6 +553,7 @@ static const struct drm_panel_funcs ams628rf01_panel_funcs = {
 	.disable = ams628rf01_disable,
 	.unprepare = ams628rf01_unprepare,
 	.get_modes = ams628rf01_get_modes,
+	.set_doze = ams628rf01_set_doze,
 };
 
 static int ams628rf01_probe(struct mipi_dsi_device *dsi)
