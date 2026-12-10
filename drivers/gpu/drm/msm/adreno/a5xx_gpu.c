@@ -697,7 +697,16 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a5xx_gpu *a5xx_gpu = to_a5xx_gpu(adreno_gpu);
 	u32 hbb;
-	int ret;
+	int i, ret;
+
+	/*
+	 * Ensure the GPU blocks (including CP_RB_RPTR/WPTR) start from a clean
+	 * reset state even if the GX power domain did not power-collapse across
+	 * runtime suspend.
+	 */
+	gpu_write(gpu, REG_A5XX_RBBM_SW_RESET_CMD, 1);
+	gpu_read(gpu, REG_A5XX_RBBM_SW_RESET_CMD);
+	gpu_write(gpu, REG_A5XX_RBBM_SW_RESET_CMD, 0);
 
 	gpu_write(gpu, REG_A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x00000003);
 
@@ -924,6 +933,10 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 	if (ret)
 		return ret;
 
+	if (a5xx_gpu->has_whereami && a5xx_gpu->shadow)
+		for (i = 0; i < gpu->nr_rings; i++)
+			a5xx_gpu->shadow[i] = 0;
+
 	if (adreno_is_a530(adreno_gpu) || adreno_is_a540(adreno_gpu))
 		a5xx_gpmu_ucode_init(gpu);
 
@@ -1007,9 +1020,7 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 	}
 
 	/* Last step - yield the ringbuffer */
-	a5xx_preempt_start(gpu);
-
-	return 0;
+	return a5xx_preempt_start(gpu);
 }
 
 static void a5xx_recover(struct msm_gpu *gpu)
