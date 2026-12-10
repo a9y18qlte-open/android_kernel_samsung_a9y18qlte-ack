@@ -1012,21 +1012,17 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb)
 {
 	struct ipa_dma *ipa_dma;
 	struct ipa_dma_trans *trans;
-	u32 nr_frags;
 	int ret;
 
 	/* Make sure source endpoint's TLV FIFO has enough entries to
 	 * hold the linear portion of the skb and all its fragments.
 	 * If not, see if we can linearize it before giving up.
 	 */
-	nr_frags = skb_shinfo(skb)->nr_frags;
-	if (nr_frags > endpoint->skb_frag_max) {
-		if (skb_linearize(skb))
-			return -E2BIG;
-		nr_frags = 0;
-	}
+	/* Linearize nonlinear skbs so each TX uses a single TRE */
+	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+		return -ENOMEM;
 
-	trans = ipa_endpoint_trans_alloc(endpoint, 1 + nr_frags);
+	trans = ipa_endpoint_trans_alloc(endpoint, 1);
 	if (!trans)
 		return -EBUSY;
 

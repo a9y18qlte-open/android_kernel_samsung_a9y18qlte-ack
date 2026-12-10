@@ -189,8 +189,8 @@ static dma_addr_t ipa_table_addr(struct ipa *ipa, bool filter_mask, u16 count)
 
 	WARN_ON(count > max_t(u32, ipa->filter_count, ipa->route_count));
 
-	/* Skip over the zero rule and possibly the filter mask */
-	skip = filter_mask ? 1 : 2;
+	/* Skip over the zero rule (8 bytes) and possibly the filter mask */
+	skip = filter_mask ? 2 : 3;
 
 	return ipa->table_addr + skip * sizeof(*ipa->table_virt);
 }
@@ -525,10 +525,10 @@ int ipa_table_init(struct ipa *ipa)
 	ipa->table_virt = virt;
 	ipa->table_addr = addr;
 
-	/* First slot is the zero rule */
+	/* First slot is the 8-byte zero rule */
 	ptr = virt;
-	*ptr = 0;
-	virt++;
+	*ptr++ = 0;
+	*ptr++ = 0;
 
 	/* Next is the filter table bitmap.  The "soft" bitmap value might
 	 * need to be converted to the hardware representation by shifting
@@ -537,17 +537,12 @@ int ipa_table_init(struct ipa *ipa)
 	 * that option, so there's no shifting required.
 	 */
 	filtered |= 1;
-	ptr = virt;
-	*ptr = cpu_to_le32(filtered);
-	virt++;
+	*ptr++ = cpu_to_le32(filtered);
 
 	/* All the rest contain the DMA address of the zero rule */
 	le_addr = cpu_to_le32(addr);
-	while (count--) {
-		ptr = virt;
-		*ptr = le_addr;
-		virt++;
-	}
+	while (count--)
+		*ptr++ = le_addr;
 
 	return 0;
 }
