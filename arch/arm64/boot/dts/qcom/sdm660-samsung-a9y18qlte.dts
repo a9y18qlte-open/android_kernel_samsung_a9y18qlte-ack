@@ -31,6 +31,7 @@
 			height = <2220>;
 			stride = <(1080 * 4)>;
 			format = "a8r8g8b8";
+			status = "disabled";
 		};
 	};
 
