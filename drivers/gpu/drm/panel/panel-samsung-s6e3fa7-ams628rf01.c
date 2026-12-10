@@ -461,7 +461,7 @@ static int ams628rf01_bl_update_status(struct backlight_device *bl)
 
 	ctx->level = backlight_get_brightness(bl);
 
-	if (!ctx->panel.prepared)
+	if (!ctx->panel.prepared || !ctx->panel.enabled)
 		return 0;
 
 	ams628rf01_test_key_on(&dsi_ctx);
