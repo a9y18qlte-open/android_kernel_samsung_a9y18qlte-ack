@@ -314,6 +314,38 @@ exit:
 }
 EXPORT_SYMBOL(drm_panel_disable);
 
+int drm_panel_set_doze(struct drm_panel *panel, bool doze)
+{
+	struct drm_panel_follower *follower;
+	int ret = 0;
+
+	if (!panel)
+		return 0;
+
+	if (panel->funcs && panel->funcs->set_doze) {
+		ret = panel->funcs->set_doze(panel, doze);
+		if (ret < 0)
+			return ret;
+	}
+
+	mutex_lock(&panel->follower_lock);
+	list_for_each_entry(follower, &panel->followers, list) {
+		int fret;
+
+		if (!follower->funcs->panel_set_doze)
+			continue;
+
+		fret = follower->funcs->panel_set_doze(follower, doze);
+		if (fret < 0)
+			dev_info(panel->dev, "%ps failed: %d\n",
+				 follower->funcs->panel_set_doze, fret);
+	}
+	mutex_unlock(&panel->follower_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL(drm_panel_set_doze);
+
 /**
  * drm_panel_get_modes - probe the available display modes of a panel
  * @panel: DRM panel
