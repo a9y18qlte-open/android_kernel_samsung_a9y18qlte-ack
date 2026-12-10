@@ -480,8 +480,13 @@ static int ams628rf01_set_doze(struct drm_panel *panel, bool doze)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb1, 0x08, 0x97);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 		mipi_dsi_msleep(&dsi_ctx, 17);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x8c, 0x08, 0x10, 0x7d);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x03);
+		if (ctx->level <= 5) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x8c, 0x08, 0x10, 0x7d);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x03);
+		} else {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x0c, 0x08, 0x10, 0x7d);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x02);
+		}
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 		mipi_dsi_msleep(&dsi_ctx, 1);
 	} else {
@@ -510,10 +515,13 @@ static int ams628rf01_bl_update_status(struct backlight_device *bl)
 
 	if (ctx->doze) {
 		ams628rf01_test_key_on(&dsi_ctx);
-		if (ctx->level <= 5)
+		if (ctx->level <= 5) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x8c, 0x08, 0x10, 0x7d);
 			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x03);
-		else
+		} else {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbb, 0x15, 0x0c, 0x08, 0x10, 0x7d);
 			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x02);
+		}
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 		ams628rf01_test_key_off(&dsi_ctx);
 		return dsi_ctx.accum_err;
