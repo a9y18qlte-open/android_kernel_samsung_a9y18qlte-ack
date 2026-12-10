@@ -616,7 +616,10 @@
 	nfc@2b {
 		compatible = "nxp,nxp-nci-i2c";
 		reg = <0x2b>;
+		clocks = <&rpmcc RPM_SMD_LN_BB_CLK3>;
+		clock-names = "rf_clk";
 		interrupts-extended = <&tlmm 40 IRQ_TYPE_EDGE_RISING>;
+		irq-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
 		enable-gpios = <&gpio_expander 12 GPIO_ACTIVE_HIGH>;
 		firmware-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 	};
