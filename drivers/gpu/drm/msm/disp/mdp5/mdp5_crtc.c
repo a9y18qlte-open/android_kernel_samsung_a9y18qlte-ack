@@ -57,6 +57,7 @@ struct mdp5_crtc {
 	bool event_vblank_ref;
 	bool wait_disp_on;
 	bool pp_done_seen;
+	bool boot_disp_done;
 	struct drm_property *doze_property;
 
 	struct {
@@ -556,6 +557,7 @@ void mdp5_crtc_complete_disp_on(struct drm_crtc *crtc)
 		return;
 
 	mdp5_crtc->wait_disp_on = false;
+	mdp5_crtc->boot_disp_done = true;
 	panel = mdp5_crtc_find_panel(crtc);
 	if (panel)
 		drm_panel_display_on(panel);
@@ -663,7 +665,15 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	mdp5_crtc->enabled = true;
 	mdp5_crtc->pp_done_seen = false;
-	mdp5_crtc->wait_disp_on = mdp5_cstate->cmd_mode;
+	if (mdp5_cstate->cmd_mode && !mdp5_crtc->boot_disp_done) {
+		mdp5_crtc->wait_disp_on = true;
+	} else {
+		struct drm_panel *panel = mdp5_crtc_find_panel(crtc);
+
+		mdp5_crtc->wait_disp_on = false;
+		if (panel)
+			drm_panel_display_on(panel);
+	}
 
 	if (mdp5_cstate->doze)
 		mdp5_crtc_update_doze(crtc, true);
