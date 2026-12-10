@@ -60,6 +60,15 @@ config NFC_VIRTUAL_NCI
 
 	  If unsure, say N.
 
+config NFC_PN547
+	tristate "NXP PN547/PN553 I2C char driver (/dev/pn547)"
+	depends on I2C
+	help
+	  This enables the NXP PN547/PN553 I2C character device driver
+	  exposing /dev/pn547 for Android libnfc-nci.
+
+	  If unsure, say N.
+
 source "drivers/nfc/fdp/Kconfig"
 source "drivers/nfc/pn544/Kconfig"
 source "drivers/nfc/pn533/Kconfig"
