@@ -16,6 +16,10 @@ bool snapshot_debugbus = false;
 MODULE_PARM_DESC(snapshot_debugbus, "Include debugbus sections in GPU devcoredump (if not fused off)");
 module_param_named(snapshot_debugbus, snapshot_debugbus, bool, 0600);
 
+bool a5xx_gpu_state = false;
+MODULE_PARM_DESC(a5xx_gpu_state, "Allow GPU state capture on A508/A509/A512 (can hard lock the CPU)");
+module_param_named(a5xx_gpu_state, a5xx_gpu_state, bool, 0600);
+
 int enable_preemption = -1;
 MODULE_PARM_DESC(enable_preemption, "Enable preemption (A7xx only) (1=on , 0=disable, -1=auto (default))");
 module_param(enable_preemption, int, 0600);

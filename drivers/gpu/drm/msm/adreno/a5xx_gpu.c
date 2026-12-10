@@ -1570,9 +1570,21 @@ static void a5xx_gpu_state_get_hlsq_regs(struct msm_gpu *gpu,
 
 static struct msm_gpu_state *a5xx_gpu_state_get(struct msm_gpu *gpu)
 {
-	struct a5xx_gpu_state *a5xx_state = kzalloc(sizeof(*a5xx_state),
-			GFP_KERNEL);
-	bool stalled = !!(gpu_read(gpu, REG_A5XX_RBBM_STATUS3) & BIT(24));
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	struct a5xx_gpu_state *a5xx_state;
+	bool stalled;
+
+	/*
+	 * On SDM630/SDM660 (A508/A509/A512) reading the register dump stalls
+	 * the bus and hard locks the CPU. In recover_worker this happens
+	 * before the GPU is reset, so one GPU fault freezes the phone.
+	 */
+	if (!a5xx_gpu_state && (adreno_is_a508(adreno_gpu) ||
+	    adreno_is_a509(adreno_gpu) || adreno_is_a512(adreno_gpu)))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	a5xx_state = kzalloc(sizeof(*a5xx_state), GFP_KERNEL);
+	stalled = !!(gpu_read(gpu, REG_A5XX_RBBM_STATUS3) & BIT(24));
 
 	if (!a5xx_state)
 		return ERR_PTR(-ENOMEM);
