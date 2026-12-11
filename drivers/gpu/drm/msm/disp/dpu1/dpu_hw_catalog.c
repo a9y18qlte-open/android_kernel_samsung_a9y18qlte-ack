@@ -79,6 +79,13 @@
 #define DMA_CURSOR_MSM8998_MASK \
 	(DMA_MSM8998_MASK | BIT(DPU_SSPP_CURSOR))
 
+/*
+ * sdm660 DMA pipes support SmartDMA (two rects per pipe), as used by the
+ * downstream MDSS driver. DMA2 is kept as a regular overlay pipe.
+ */
+#define DMA_SDM660_MASK_SDMA \
+	(DMA_MSM8998_MASK | BIT(DPU_SSPP_SMART_DMA_V2))
+
 #define RGB_MSM8953_MASK \
 	(BIT(DPU_SSPP_QOS))
 
