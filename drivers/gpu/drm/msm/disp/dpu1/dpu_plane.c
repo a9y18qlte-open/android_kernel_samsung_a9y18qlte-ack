@@ -1155,12 +1155,15 @@ static int dpu_plane_try_multirect_shared(struct dpu_plane_state *pstate,
 
 	if (pipe_cfg->dst_rect.y1 >= prev_pipe_cfg->dst_rect.y2 + 2 * max_tile_height ||
 	    prev_pipe_cfg->dst_rect.y1 >= pipe_cfg->dst_rect.y2 + 2 * max_tile_height) {
+		/* rects are fetched in order: rect0 must be the upper one */
+		bool cur_first = pipe_cfg->dst_rect.y1 < prev_pipe_cfg->dst_rect.y1;
+
 		pipe->sspp = prev_pipe->sspp;
 
-		pipe->multirect_index = DPU_SSPP_RECT_1;
+		pipe->multirect_index = cur_first ? DPU_SSPP_RECT_0 : DPU_SSPP_RECT_1;
 		pipe->multirect_mode = DPU_SSPP_MULTIRECT_TIME_MX;
 
-		prev_pipe->multirect_index = DPU_SSPP_RECT_0;
+		prev_pipe->multirect_index = cur_first ? DPU_SSPP_RECT_1 : DPU_SSPP_RECT_0;
 		prev_pipe->multirect_mode = DPU_SSPP_MULTIRECT_TIME_MX;
 
 		return true;
