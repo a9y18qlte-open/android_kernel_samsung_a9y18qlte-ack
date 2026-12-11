@@ -17,6 +17,8 @@
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_bridge.h>
+#include <drm/drm_panel.h>
 
 #include "msm_drv.h"
 #include "dpu_kms.h"
@@ -174,6 +176,10 @@ enum dpu_enc_rc_states {
 struct dpu_encoder_virt {
 	struct drm_encoder base;
 	spinlock_t enc_spinlock;
+
+	/* panel display_on is sent after the first frame (see mdp5) */
+	bool wait_disp_on;
+	struct work_struct disp_on_work;
 
 	bool enabled;
 	bool commit_done_timedout;
@@ -1374,6 +1380,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
+	WRITE_ONCE(dpu_enc->wait_disp_on, true);
 	dpu_enc->enabled = true;
 
 out:
@@ -1400,6 +1407,9 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 	 */
 	if (old_state && old_state->self_refresh_active)
 		return;
+
+	WRITE_ONCE(dpu_enc->wait_disp_on, false);
+	cancel_work_sync(&dpu_enc->disp_on_work);
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
@@ -1552,6 +1562,24 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_encoder *drm_enc,
 	}
 }
 
+static void dpu_encoder_disp_on_work(struct work_struct *work)
+{
+	struct dpu_encoder_virt *dpu_enc =
+		container_of(work, struct dpu_encoder_virt, disp_on_work);
+
+	drm_for_each_bridge_in_chain(&dpu_enc->base, bridge) {
+		struct drm_panel *panel;
+
+		if (!bridge->of_node)
+			continue;
+		panel = of_drm_find_panel(bridge->of_node);
+		if (!IS_ERR(panel)) {
+			drm_panel_display_on(panel);
+			break;
+		}
+	}
+}
+
 /**
  * dpu_encoder_frame_done_callback - Notify virtual encoder that this phys
  *     encoder completes last request frame
@@ -1594,6 +1622,12 @@ void dpu_encoder_frame_done_callback(
 		if (!dpu_enc->frame_busy_mask[0]) {
 			atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 			timer_delete(&dpu_enc->frame_done_timer);
+
+			if ((event & DPU_ENCODER_FRAME_EVENT_DONE) &&
+			    READ_ONCE(dpu_enc->wait_disp_on)) {
+				WRITE_ONCE(dpu_enc->wait_disp_on, false);
+				schedule_work(&dpu_enc->disp_on_work);
+			}
 
 			dpu_encoder_resource_control(drm_enc,
 					DPU_ENC_RC_EVENT_FRAME_DONE);
@@ -2786,6 +2820,7 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
 
 	INIT_DELAYED_WORK(&dpu_enc->delayed_off_work,
 			dpu_encoder_off_work);
+	INIT_WORK(&dpu_enc->disp_on_work, dpu_encoder_disp_on_work);
 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
 
 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
