@@ -195,7 +195,16 @@
 	};
 };
 
+&{/firmware/scm} {
+	qcom,dload-mode = <&tcsr_boot_misc 0>;
+};
+
 &soc {
+	tcsr_boot_misc: syscon@1fd3000 {
+		compatible = "syscon";
+		reg = <0x01fd3000 0x1000>;
+	};
+
 	cpufreq@179c0000 {
 		compatible = "qcom,sdm660-osm-cprh";
 		reg = <0x179c0000 0x4000>,	/* OSM, both clusters */
