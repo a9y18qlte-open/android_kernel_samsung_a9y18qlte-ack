@@ -537,6 +537,30 @@ static void dpu_kms_wait_flush(struct msm_kms *kms, unsigned crtc_mask)
 		dpu_kms_wait_for_commit_done(kms, crtc);
 }
 
+/*
+ * On command mode panels the flush only completes at the next pp_done, so
+ * waiting for it at the end of commit_tail delays hw_done by up to a frame.
+ * ->wait_flush() at the start of the next commit already waits for it.
+ */
+static bool dpu_kms_defer_wait_flush(struct msm_kms *kms, unsigned crtc_mask)
+{
+	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+	struct drm_crtc *crtc;
+	struct drm_encoder *encoder;
+
+	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
+		if (!crtc->state->active || !crtc->state->encoder_mask)
+			return false;
+
+		drm_for_each_encoder_mask(encoder, crtc->dev,
+					  crtc->state->encoder_mask)
+			if (dpu_encoder_get_intf_mode(encoder) != INTF_MODE_CMD)
+				return false;
+	}
+
+	return true;
+}
+
 static const char *dpu_vsync_sources[] = {
 	[DPU_VSYNC_SOURCE_GPIO_0] = "mdp_vsync_p",
 	[DPU_VSYNC_SOURCE_GPIO_1] = "mdp_vsync_s",
@@ -1081,6 +1105,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.check_mode_changed = dpu_kms_check_mode_changed,
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
+	.defer_wait_flush = dpu_kms_defer_wait_flush,
 	.complete_commit = dpu_kms_complete_commit,
 	.enable_vblank   = dpu_kms_enable_vblank,
 	.disable_vblank  = dpu_kms_disable_vblank,
