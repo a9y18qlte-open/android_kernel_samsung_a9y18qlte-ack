@@ -890,6 +890,32 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			primary_planes[primary_planes_idx++] = plane;
 	}
 
+	/*
+	 * With virtual planes, a SmartDMA SSPP can feed two planes. Expose one
+	 * extra overlay plane per such SSPP so userspace can use the second rect.
+	 */
+	if (dpu_use_virtual_planes) {
+		/* never expose more planes than the mixer can stage */
+		int extra = catalog->caps->max_mixer_blendstages - DPU_STAGE_0 -
+			    catalog->sspp_count;
+
+		for (i = 0; i < catalog->sspp_count && extra > 0; i++) {
+			struct drm_plane *plane;
+
+			if (!(catalog->sspp[i].features &
+			      (BIT(DPU_SSPP_SMART_DMA_V1) | BIT(DPU_SSPP_SMART_DMA_V2))))
+				continue;
+
+			plane = dpu_plane_init_virtual(dev, DRM_PLANE_TYPE_OVERLAY,
+						       (1UL << max_crtc_count) - 1);
+			if (IS_ERR(plane)) {
+				DPU_ERROR("dpu_plane_init_virtual failed\n");
+				return PTR_ERR(plane);
+			}
+			extra--;
+		}
+	}
+
 	max_crtc_count = min(max_crtc_count, primary_planes_idx);
 
 	/* Create one CRTC per encoder */
