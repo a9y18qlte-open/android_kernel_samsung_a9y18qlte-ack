@@ -1101,3 +1101,29 @@
 		vin-supply = <&vreg_l5b_2p95>;
 	};
 };
+
+&pwr_cpu_sleep_0 {
+	arm,psci-suspend-param = <0x00000002>;
+	entry-latency-us = <70>;
+	exit-latency-us = <63>;
+	min-residency-us = <172>;
+};
+
+&pwr_cpu_sleep_1 {
+	entry-latency-us = <290>;
+	exit-latency-us = <376>;
+	min-residency-us = <666>;
+};
+
+&perf_cpu_sleep_0 {
+	arm,psci-suspend-param = <0x00000002>;
+	entry-latency-us = <50>;
+	exit-latency-us = <60>;
+	min-residency-us = <181>;
+};
+
+&perf_cpu_sleep_1 {
+	entry-latency-us = <297>;
+	exit-latency-us = <324>;
+	min-residency-us = <621>;
+};
