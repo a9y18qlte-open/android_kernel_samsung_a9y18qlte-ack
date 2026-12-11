@@ -238,10 +238,13 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 		 * report rate such that every report contains only 1 sample.
 		 * This gives us the lowest latency.
 		 */
-		if (sensor->data_types[0].native_sample_rates)
+		if (sensor->data_types[0].cur_sample_rate) {
+			sample_rate = sensor->data_types[0].cur_sample_rate;
+		} else if (sensor->data_types[0].native_sample_rates) {
 			sample_rate = sensor->data_types[0].native_sample_rates
 					[sensor->data_types[0]
 						 .native_sample_rate_count - 1];
+		}
 
 		/*
 		 * SMGR may support a lower maximum sample rate than natively
