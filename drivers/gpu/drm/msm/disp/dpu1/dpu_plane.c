@@ -1049,21 +1049,10 @@ static int dpu_plane_try_multirect_shared(struct dpu_plane_state *pstate,
 
 	r_pipe->sspp = NULL;
 
-	if (dpu_plane_is_parallel_capable(pipe_cfg, fmt, max_linewidth) &&
-	    dpu_plane_is_parallel_capable(prev_pipe_cfg, prev_fmt, max_linewidth) &&
-	    (pipe_cfg->dst_rect.x1 >= prev_pipe_cfg->dst_rect.x2 ||
-	     prev_pipe_cfg->dst_rect.x1 >= pipe_cfg->dst_rect.x2)) {
-		pipe->sspp = prev_pipe->sspp;
-
-		pipe->multirect_index = DPU_SSPP_RECT_1;
-		pipe->multirect_mode = DPU_SSPP_MULTIRECT_PARALLEL;
-
-		prev_pipe->multirect_index = DPU_SSPP_RECT_0;
-		prev_pipe->multirect_mode = DPU_SSPP_MULTIRECT_PARALLEL;
-
-		return true;
-	}
-
+	/*
+	 * Prefer time-multiplexed fetch: it fetches one rect at a time and needs
+	 * a vertical gap of two lines (or UBWC tiles) between the rects.
+	 */
 	if (pipe_cfg->dst_rect.y1 >= prev_pipe_cfg->dst_rect.y2 + 2 * max_tile_height ||
 	    prev_pipe_cfg->dst_rect.y1 >= pipe_cfg->dst_rect.y2 + 2 * max_tile_height) {
 		/* rects are fetched in order: rect0 must be the upper one */
@@ -1076,6 +1065,22 @@ static int dpu_plane_try_multirect_shared(struct dpu_plane_state *pstate,
 
 		prev_pipe->multirect_index = cur_first ? DPU_SSPP_RECT_1 : DPU_SSPP_RECT_0;
 		prev_pipe->multirect_mode = DPU_SSPP_MULTIRECT_TIME_MX;
+
+		return true;
+	}
+
+	/* parallel fetch of side-by-side rects */
+	if (dpu_plane_is_parallel_capable(pipe_cfg, fmt, max_linewidth) &&
+	    dpu_plane_is_parallel_capable(prev_pipe_cfg, prev_fmt, max_linewidth) &&
+	    (pipe_cfg->dst_rect.x1 >= prev_pipe_cfg->dst_rect.x2 ||
+	     prev_pipe_cfg->dst_rect.x1 >= pipe_cfg->dst_rect.x2)) {
+		pipe->sspp = prev_pipe->sspp;
+
+		pipe->multirect_index = DPU_SSPP_RECT_1;
+		pipe->multirect_mode = DPU_SSPP_MULTIRECT_PARALLEL;
+
+		prev_pipe->multirect_index = DPU_SSPP_RECT_0;
+		prev_pipe->multirect_mode = DPU_SSPP_MULTIRECT_PARALLEL;
 
 		return true;
 	}
@@ -1184,7 +1189,9 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 					      struct dpu_global_state *global_state,
 					      struct drm_atomic_state *state,
 					      struct drm_plane_state *plane_state,
-					      struct drm_plane_state *prev_adjacent_plane_state)
+					      struct drm_plane_state *prev_adjacent_plane_state,
+					      struct drm_plane_state **states,
+					      unsigned int idx, bool tall_vig)
 {
 	const struct drm_crtc_state *crtc_state = NULL;
 	struct drm_plane *plane = plane_state->plane;
@@ -1221,12 +1228,57 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 		(plane_state->src_h >> 16 != plane_state->crtc_h);
 
 	reqs.rot90 = drm_rotation_90_or_270(plane_state->rotation);
+	reqs.no_vig = false;
+	reqs.prefer_vig = false;
 
 	if (drm_rect_width(&r_pipe_cfg->src_rect) == 0) {
-		if (!prev_adjacent_pstate ||
-		    !dpu_plane_try_multirect_shared(pstate, prev_adjacent_pstate, fmt,
-						    dpu_kms->catalog->caps->max_linewidth)) {
-			pipe->sspp = dpu_rm_reserve_sspp(&dpu_kms->rm, global_state, crtc, &reqs);
+		u32 max_lw = dpu_kms->catalog->caps->max_linewidth;
+		bool shared = prev_adjacent_pstate &&
+			dpu_plane_try_multirect_shared(pstate, prev_adjacent_pstate,
+						       fmt, max_lw);
+
+		/*
+		 * Keep VIG SSPPs for planes that need scaling or YUV: an RGB
+		 * plane takes a free DMA SSPP, else shares a SmartDMA SSPP with
+		 * any earlier plane, and only then falls back to VIG. On the
+		 * second pass, tall planes (which rarely share an SSPP) take VIG
+		 * first, leaving the SmartDMA rects to the thin ones.
+		 */
+		if (!shared && tall_vig && crtc_state && !reqs.scale &&
+		    !reqs.yuv && !reqs.rot90 &&
+		    plane_state->crtc_h * 2 > crtc_state->mode.vdisplay) {
+			reqs.prefer_vig = true;
+			pipe->sspp = dpu_rm_reserve_sspp(&dpu_kms->rm, global_state,
+							 crtc, &reqs);
+			reqs.prefer_vig = false;
+		}
+
+		if (!shared && !pipe->sspp && !reqs.scale && !reqs.yuv &&
+		    !reqs.rot90) {
+			unsigned int j;
+
+			reqs.no_vig = true;
+			pipe->sspp = dpu_rm_reserve_sspp(&dpu_kms->rm, global_state,
+							 crtc, &reqs);
+			reqs.no_vig = false;
+
+			for (j = 0; !pipe->sspp && j < idx; j++) {
+				if (!states[j] || !states[j]->visible ||
+				    states[j] == prev_adjacent_plane_state)
+					continue;
+				shared = dpu_plane_try_multirect_shared(pstate,
+						to_dpu_plane_state(states[j]),
+						fmt, max_lw);
+				if (shared)
+					break;
+			}
+		}
+
+		if (!shared) {
+			if (!pipe->sspp)
+				pipe->sspp = dpu_rm_reserve_sspp(&dpu_kms->rm,
+								 global_state,
+								 crtc, &reqs);
 			if (!pipe->sspp)
 				return -ENODEV;
 
@@ -1263,11 +1315,11 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 	return dpu_plane_atomic_check_sspp(plane, state, crtc_state);
 }
 
-int dpu_assign_plane_resources(struct dpu_global_state *global_state,
-			       struct drm_atomic_state *state,
-			       struct drm_crtc *crtc,
-			       struct drm_plane_state **states,
-			       unsigned int num_planes)
+static int dpu_assign_plane_resources_pass(struct dpu_global_state *global_state,
+					   struct drm_atomic_state *state,
+					   struct drm_crtc *crtc,
+					   struct drm_plane_state **states,
+					   unsigned int num_planes, bool tall_vig)
 {
 	unsigned int i;
 	struct drm_plane_state *prev_adjacent_plane_state = NULL;
@@ -1281,7 +1333,8 @@ int dpu_assign_plane_resources(struct dpu_global_state *global_state,
 
 		int ret = dpu_plane_virtual_assign_resources(crtc, global_state,
 							     state, plane_state,
-							     prev_adjacent_plane_state);
+							     prev_adjacent_plane_state,
+							     states, i, tall_vig);
 		if (ret)
 			return ret;
 
@@ -1289,6 +1342,25 @@ int dpu_assign_plane_resources(struct dpu_global_state *global_state,
 	}
 
 	return 0;
+}
+
+int dpu_assign_plane_resources(struct dpu_global_state *global_state,
+			       struct drm_atomic_state *state,
+			       struct drm_crtc *crtc,
+			       struct drm_plane_state **states,
+			       unsigned int num_planes)
+{
+	int ret;
+
+	ret = dpu_assign_plane_resources_pass(global_state, state, crtc,
+					      states, num_planes, false);
+	if (ret != -ENODEV)
+		return ret;
+
+	dpu_rm_release_all_sspp(global_state, crtc);
+
+	return dpu_assign_plane_resources_pass(global_state, state, crtc,
+					       states, num_planes, true);
 }
 
 static void dpu_plane_flush_csc(struct dpu_plane *pdpu, struct dpu_sw_pipe *pipe)

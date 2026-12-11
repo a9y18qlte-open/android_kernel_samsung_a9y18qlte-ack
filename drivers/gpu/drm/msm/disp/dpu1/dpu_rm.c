@@ -840,11 +840,13 @@ struct dpu_hw_sspp *dpu_rm_reserve_sspp(struct dpu_rm *rm,
 {
 	struct dpu_hw_sspp *hw_sspp = NULL;
 
-	if (!reqs->scale && !reqs->yuv)
+	if (reqs->prefer_vig)
+		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_VIG);
+	if (!hw_sspp && !reqs->scale && !reqs->yuv)
 		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_DMA);
 	if (!hw_sspp && !reqs->yuv)
 		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_RGB);
-	if (!hw_sspp)
+	if (!hw_sspp && !reqs->no_vig)
 		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_VIG);
 
 	return hw_sspp;

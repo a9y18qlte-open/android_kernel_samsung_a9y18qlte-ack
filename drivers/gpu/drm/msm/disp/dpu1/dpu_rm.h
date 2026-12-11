@@ -45,6 +45,8 @@ struct dpu_rm_sspp_requirements {
 	bool yuv;
 	bool scale;
 	bool rot90;
+	bool no_vig;	/* do not fall back to a VIG SSPP */
+	bool prefer_vig; /* try a VIG SSPP first */
 };
 
 /**
