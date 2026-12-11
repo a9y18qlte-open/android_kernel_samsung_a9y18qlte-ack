@@ -163,6 +163,18 @@ config QCOM_RPMH
 	  of hardware components aggregate requests for these resources and
 	  help apply the aggregated state on the resource.
 
+config QCOM_BOOT_ADSP_COMPAT
+	tristate "Qualcomm downstream boot_adsp sysfs compatibility"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Provide /sys/kernel/boot_adsp/boot, the node of the downstream
+	  adsp-loader driver, for Android vendor init scripts that write to it
+	  or wait for it. Writes are ignored: the remoteproc driver boots the
+	  ADSP.
+
+	  Say M here if Android vendor userspace from a downstream kernel runs
+	  on this kernel.
+
 config QCOM_SNS_REG
 	tristate "Qualcomm Sensors Registry service"
 	select QCOM_QMI_HELPERS
