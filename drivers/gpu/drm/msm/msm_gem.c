@@ -51,17 +51,26 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct msm_context *ctx = file->driver_priv;
 	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct drm_gpuvm *vm = ctx->vm;
 	struct drm_exec exec;
 
 	update_ctx_mem(file, -obj->size);
 	msm_gem_vma_put(obj);
 
 	/*
+	 * Without per-process pagetables (a5xx) every context maps into the
+	 * global VM, so a context that never created its VM (the allocator)
+	 * can still close the last handle of a buffer mapped there.
+	 */
+	if (!vm && priv->gpu && !priv->gpu->funcs->create_private_vm)
+		vm = priv->gpu->vm;
+
+	/*
 	 * If VM isn't created yet, nothing to cleanup.  And in fact calling
 	 * put_iova_spaces() with vm=NULL would be bad, in that it will tear-
 	 * down the mappings of shared buffers in other contexts.
 	 */
-	if (!ctx->vm)
+	if (!vm)
 		return;
 
 	/*
@@ -73,14 +82,12 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 		return;
 
 	/*
-	 * Targets without per-process pagetables (a5xx) share one GPU VM
-	 * between all contexts, so a handle closing in one process must not
-	 * unmap a buffer that another process (e.g. SF vs. the allocator)
-	 * still has a handle to.  But the mapping holds a reference on the
-	 * BO, so it must be torn down when the last handle goes away or
-	 * every shared buffer leaks (pinned pages, never freed).
+	 * The global VM is shared between all contexts, so a handle closing
+	 * in one process must not unmap a buffer that another process still
+	 * has a handle to.  The mapping holds a reference on the BO, so it is
+	 * torn down when the last handle goes away.
 	 */
-	if (priv->gpu && ctx->vm == priv->gpu->vm) {
+	if (priv->gpu && vm == priv->gpu->vm) {
 		unsigned int handles;
 
 		mutex_lock(&obj->dev->object_name_lock);
@@ -98,8 +105,8 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
 			      MAX_SCHEDULE_TIMEOUT);
 
-	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
-	put_iova_spaces(obj, ctx->vm, true, "close");
+	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+	put_iova_spaces(obj, vm, true, "close");
 	drm_exec_fini(&exec);     /* drop locks */
 }
 
