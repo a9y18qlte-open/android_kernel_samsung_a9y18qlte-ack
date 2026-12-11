@@ -8,7 +8,7 @@
 
 static const struct dpu_caps sdm660_dpu_caps = {
 	.max_mixer_width = DEFAULT_DPU_OUTPUT_LINE_WIDTH,
-	.max_mixer_blendstages = 0x7,
+	.max_mixer_blendstages = 0x8, /* 7 layer stages + base, as MDSS 3.2 */
 	.has_src_split = true,
 	.has_dim_layer = true,
 	.has_idle_pc = true,
@@ -72,24 +72,24 @@ static const struct dpu_sspp_cfg sdm660_sspp[] = {
 		.clk_ctrl = DPU_CLK_CTRL_VIG1,
 	}, {
 		.name = "sspp_8", .id = SSPP_DMA0,
-		.base = 0x24000, .len = 0x1ac,
-		.features = DMA_MSM8998_MASK,
+		.base = 0x24000, .len = 0x1c8,
+		.features = DMA_SDM660_MASK_SDMA,
 		.sblk = &dpu_dma_sblk,
 		.xin_id = 1,
 		.type = SSPP_TYPE_DMA,
 		.clk_ctrl = DPU_CLK_CTRL_DMA0,
 	}, {
 		.name = "sspp_9", .id = SSPP_DMA1,
-		.base = 0x26000, .len = 0x1ac,
-		.features = DMA_MSM8998_MASK,
+		.base = 0x26000, .len = 0x1c8,
+		.features = DMA_SDM660_MASK_SDMA,
 		.sblk = &dpu_dma_sblk,
 		.xin_id = 5,
 		.type = SSPP_TYPE_DMA,
 		.clk_ctrl = DPU_CLK_CTRL_DMA1,
 	}, {
 		.name = "sspp_10", .id = SSPP_DMA2,
-		.base = 0x28000, .len = 0x1ac,
-		.features = DMA_CURSOR_MSM8998_MASK,
+		.base = 0x28000, .len = 0x1c8,
+		.features = DMA_SDM660_MASK_SDMA,
 		.sblk = &dpu_dma_sblk,
 		.xin_id = 9,
 		.type = SSPP_TYPE_DMA,
