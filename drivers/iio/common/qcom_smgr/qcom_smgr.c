@@ -482,9 +482,9 @@ EXPORT_SYMBOL_GPL(qcom_smgr_iio_info);
 /* SMGR reports values for 3-axis sensors in north-east-down coordinates */
 static const struct iio_mount_matrix qcom_smgr_iio_mount_matrix = {
 	.rotation = {
-		"0", "-1", "0",
-		"-1", "0", "0",
-		"0", "0", "1"
+		"0", "1", "0",
+		"1", "0", "0",
+		"0", "0", "-1"
 	}
 };
 
