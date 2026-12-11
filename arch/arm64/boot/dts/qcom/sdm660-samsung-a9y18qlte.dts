@@ -320,6 +320,7 @@
 &pon {
 	qcom,warm-reset;
 	qcom,s2-warm-reset;
+	qcom,sec-restart-reasons;
 	qcom,imem-restart-reason = <0x146bf65c>;
 };
 
@@ -334,6 +335,7 @@
 			compatible = "qcom,pm8998-pon";
 			reg = <0x800>;
 			qcom,warm-reset;
+			qcom,hard-reset-type = <0x4>;
 		};
 	};
 };

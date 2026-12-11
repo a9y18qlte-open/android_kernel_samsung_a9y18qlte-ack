@@ -19,6 +19,7 @@
 #define PON_PS_HOLD_RESET_EN		BIT(7)
 #define PON_PS_HOLD_TYPE_MASK		GENMASK(3, 0)
 #define PON_PS_HOLD_TYPE_WARM_RESET	0x1
+#define PON_PS_HOLD_TYPE_HARD_RESET	0x7
 #define PON_KPDPWR_RESIN_S2_CTL		0x4a
 #define PON_KPDPWR_RESIN_S2_CTL2	0x4b
 #define PON_SOFT_RB_SPARE		0x8f
@@ -36,36 +37,118 @@ struct qcom_pon {
 	long reason_shift;
 	u32 recovery_magic;
 	void __iomem *imem_restart_reason;
+	u32 hard_reset_type;
+	bool sec_restart_reasons;
 };
 
 static int qcom_pon_restart_prio = SYS_OFF_PRIO_HIGH;
-static bool restart_to_recovery;
-module_param(restart_to_recovery, bool, 0644);
-MODULE_PARM_DESC(restart_to_recovery, "Boot recovery when restarting from a panic");
+
+#define SEC_PON_NORMALBOOT		0x14
+#define SEC_PON_KERNEL_PANIC		0x1c
+#define SEC_RR_NORMAL			0x00000000
+#define SEC_RR_REBOOT			0x77665501
+#define SEC_RR_RECOVERY			0x77665502
+
+struct sec_pon_reason {
+	const char *cmd;
+	u8 pon;
+	bool imem_normal;
+};
+
+static const struct sec_pon_reason sec_pon_reasons[] = {
+	{ "userrequested", 0x14 },
+	{ "GlobalActions restart", 0x14 },
+	{ "silent.sec", 0x14 },
+	{ "download", 0x15 },
+	{ "nvbackup", 0x16 },
+	{ "nvrestore", 0x17 },
+	{ "nverase", 0x18 },
+	{ "nvrecovery", 0x19 },
+	{ "cpmem_on", 0x35 },
+	{ "cpmem_off", 0x36 },
+	{ "mbsmem_on", 0x3e },
+	{ "mbsmem_off", 0x3f },
+	{ "sud", 0, true },
+	{ "debug", 0, true },
+	{ "cpdebug", 0, true },
+	{ "forceupload", 0, true },
+};
+
+static u8 sec_pon_opt(const char *cmd, unsigned long opt)
+{
+	if (!strncmp(cmd, "sud", 3))
+		return 0x20 | (opt & 0xf);
+	if (!strncmp(cmd, "cpdebug", 7))
+		return opt == 0x5500 ? 0x33 : opt == 0x55ff ? 0x34 : 0;
+	if (!strncmp(cmd, "debug", 5))
+		return opt == 0x4f4c ? 0x30 : opt == 0x494d ? 0x31 :
+		       opt == 0x4948 ? 0x32 : 0;
+	return opt ? 0x48 : 0x49;
+}
+
+static bool qcom_pon_need_warm(const char *cmd)
+{
+	return panic_in_progress() ||
+	       (cmd && (!strncmp(cmd, "recovery", 8) || !strcmp(cmd, "edl")));
+}
+
+static void qcom_pon_sec_reason(struct qcom_pon *pon, const char *cmd)
+{
+	bool panic = panic_in_progress();
+	u32 rr = SEC_RR_REBOOT;
+	u8 reason = SEC_PON_NORMALBOOT;
+	size_t i;
+
+	if (panic) {
+		reason = SEC_PON_KERNEL_PANIC;
+		rr = SEC_RR_NORMAL;
+	} else if (!cmd || !*cmd) {
+		rr = SEC_RR_NORMAL;
+	} else if (!strncmp(cmd, "recovery", 8)) {
+		reason = pon->recovery_magic;
+		rr = SEC_RR_RECOVERY;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(sec_pon_reasons); i++) {
+			const struct sec_pon_reason *r = &sec_pon_reasons[i];
+			size_t len = strlen(r->cmd);
+			unsigned long opt;
+
+			if (strncmp(cmd, r->cmd, len))
+				continue;
+			reason = r->pon;
+			if (!reason)
+				reason = kstrtoul(cmd + len, 0, &opt) ? 0 :
+					 sec_pon_opt(cmd, opt);
+			if (r->imem_normal)
+				rr = SEC_RR_NORMAL;
+			break;
+		}
+	}
+
+	regmap_update_bits(pon->regmap, pon->baseaddr + PON_SOFT_RB_SPARE,
+			   GENMASK(7, pon->reason_shift),
+			   reason << pon->reason_shift);
+	if (pon->imem_restart_reason)
+		writel(rr, pon->imem_restart_reason);
+}
 
 static int qcom_pon_restart(struct sys_off_data *data)
 {
 	struct qcom_pon *pon = data->cb_data;
 	u32 base = pon->baseaddr;
+	u32 type = qcom_pon_need_warm(data->cmd) ?
+		   PON_PS_HOLD_TYPE_WARM_RESET : pon->hard_reset_type;
 
 	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL2,
 			   PON_PS_HOLD_RESET_EN, 0);
 	udelay(500);
 	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL,
-			   PON_PS_HOLD_TYPE_MASK, PON_PS_HOLD_TYPE_WARM_RESET);
+			   PON_PS_HOLD_TYPE_MASK, type);
 	regmap_update_bits(pon->regmap, base + PON_PS_HOLD_RESET_CTL2,
 			   PON_PS_HOLD_RESET_EN, PON_PS_HOLD_RESET_EN);
 
-	if (!panic_in_progress())
-		return NOTIFY_DONE;
-
-	if (restart_to_recovery && pon->recovery_magic && pon->reason_shift)
-		regmap_update_bits(pon->regmap, base + PON_SOFT_RB_SPARE,
-				   GENMASK(7, pon->reason_shift),
-				   pon->recovery_magic << pon->reason_shift);
-
-	if (restart_to_recovery && pon->imem_restart_reason)
-		writel(0x77665502, pon->imem_restart_reason);
+	if (pon->sec_restart_reasons && pon->reason_shift)
+		qcom_pon_sec_reason(pon, data->cmd);
 
 	return NOTIFY_DONE;
 }
@@ -125,6 +208,12 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	of_property_read_u32(pdev->dev.of_node, "mode-recovery",
 			     &pon->recovery_magic);
+
+	pon->hard_reset_type = PON_PS_HOLD_TYPE_HARD_RESET;
+	of_property_read_u32(pdev->dev.of_node, "qcom,hard-reset-type",
+			     &pon->hard_reset_type);
+	pon->sec_restart_reasons = of_property_read_bool(pdev->dev.of_node,
+							 "qcom,sec-restart-reasons");
 
 	{
 		u32 imem;
