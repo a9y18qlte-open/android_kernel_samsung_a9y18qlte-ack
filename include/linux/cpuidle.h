@@ -118,6 +118,7 @@ struct cpuidle_device {
 
 DECLARE_PER_CPU(struct cpuidle_device *, cpuidle_devices);
 DECLARE_PER_CPU(struct cpuidle_device, cpuidle_dev);
+DECLARE_PER_CPU(u64, cpuidle_busy_end_ns);
 
 static __always_inline void ct_cpuidle_enter(void)
 {
