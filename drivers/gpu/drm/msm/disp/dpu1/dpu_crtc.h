@@ -157,6 +157,9 @@ struct dpu_crtc {
 	struct drm_crtc base;
 	char name[DPU_CRTC_NAME_SIZE];
 
+	/* "DOZE" property: panel low power (AOD) mode, set by the HWC */
+	struct drm_property *doze_property;
+
 	struct drm_pending_vblank_event *event;
 	u32 vsync_count;
 
@@ -225,6 +228,8 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	bool doze;
 };
 
 #define to_dpu_crtc_state(x) \

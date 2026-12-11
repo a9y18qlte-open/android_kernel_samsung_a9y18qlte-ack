@@ -13,6 +13,8 @@
 #include <linux/bits.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
@@ -887,6 +889,41 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 	 */
 }
 
+static struct drm_panel *dpu_crtc_find_panel(struct drm_crtc *crtc)
+{
+	struct drm_encoder *encoder;
+	struct drm_bridge *bridge;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+		drm_for_each_bridge_in_chain(encoder, bridge) {
+			struct drm_panel *panel;
+
+			if (!bridge->of_node)
+				continue;
+			panel = of_drm_find_panel(bridge->of_node);
+			if (!IS_ERR(panel))
+				return panel;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Doze keeps the panel on in its low power mode (AOD). The panel and its
+ * followers (touch double-tap wake) switch modes, and system suspend
+ * leaves the display alone while it is active (see msm_kms_pm_prepare()).
+ */
+static void dpu_crtc_update_doze(struct drm_crtc *crtc, bool doze)
+{
+	struct msm_drm_private *priv = crtc->dev->dev_private;
+	struct drm_panel *panel = dpu_crtc_find_panel(crtc);
+
+	priv->doze_active = doze;
+	if (panel)
+		drm_panel_set_doze(panel, doze);
+}
+
 static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		struct drm_atomic_state *state)
 {
@@ -896,6 +933,7 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct msm_drm_private *priv;
 	unsigned long flags;
 	struct dpu_crtc_state *cstate;
+	struct drm_crtc_state *old_crtc_state;
 
 	if (!crtc->state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_flush\n",
@@ -907,6 +945,10 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	dpu_crtc = to_dpu_crtc(crtc);
 	cstate = to_dpu_crtc_state(crtc->state);
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+	if (old_crtc_state && to_dpu_crtc_state(old_crtc_state)->doze != cstate->doze)
+		dpu_crtc_update_doze(crtc, cstate->doze);
 	dev = crtc->dev;
 	priv = dev->dev_private;
 
@@ -1143,6 +1185,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct drm_encoder *encoder;
+	struct msm_drm_private *priv;
 	unsigned long flags;
 	bool release_bandwidth = false;
 
@@ -1211,6 +1254,9 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 
+	priv = crtc->dev->dev_private;
+	priv->doze_active = false;
+
 	pm_runtime_put_sync(crtc->dev->dev);
 }
 
@@ -1250,6 +1296,9 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	/* Enable/restore vblank irq handling */
 	drm_crtc_vblank_on(crtc);
+
+	if (to_dpu_crtc_state(crtc->state)->doze)
+		dpu_crtc_update_doze(crtc, true);
 }
 
 static bool dpu_crtc_needs_dirtyfb(struct drm_crtc_state *cstate)
@@ -1758,6 +1807,32 @@ static int _dpu_crtc_init_debugfs(struct drm_crtc *crtc)
 }
 #endif /* CONFIG_DEBUG_FS */
 
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
+					struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t val)
+{
+	if (property == to_dpu_crtc(crtc)->doze_property) {
+		to_dpu_crtc_state(state)->doze = !!val;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
+					const struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t *val)
+{
+	if (property == to_dpu_crtc(crtc)->doze_property) {
+		*val = to_dpu_crtc_state(state)->doze;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static int dpu_crtc_late_register(struct drm_crtc *crtc)
 {
 	return _dpu_crtc_init_debugfs(crtc);
@@ -1770,6 +1845,8 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.atomic_duplicate_state = dpu_crtc_duplicate_state,
 	.atomic_destroy_state = dpu_crtc_destroy_state,
 	.atomic_print_state = dpu_crtc_atomic_print_state,
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 	.late_register = dpu_crtc_late_register,
 	.verify_crc_source = dpu_crtc_verify_crc_source,
 	.set_crc_source = dpu_crtc_set_crc_source,
@@ -1834,6 +1911,10 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 	}
 
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
+
+	dpu_crtc->doze_property = drm_property_create_bool(dev, 0, "DOZE");
+	if (dpu_crtc->doze_property)
+		drm_object_attach_property(&crtc->base, dpu_crtc->doze_property, 0);
 
 	if (dpu_kms->catalog->dspp_count)
 		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
