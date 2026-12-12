@@ -2831,8 +2831,17 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 		return ret;
 
 	dwc3_event_buffers_setup(dwc);
-	__dwc3_gadget_start(dwc);
-	return dwc3_gadget_run_stop(dwc, true);
+	ret = __dwc3_gadget_start(dwc);
+	if (ret) {
+		dwc3_event_buffers_cleanup(dwc);
+		return ret;
+	}
+	ret = dwc3_gadget_run_stop(dwc, true);
+	if (ret) {
+		dwc3_gadget_soft_disconnect(dwc);
+		dwc3_event_buffers_cleanup(dwc);
+	}
+	return ret;
 }
 
 static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
@@ -3026,7 +3035,9 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
 	dep->flags = 0;
 	ret = __dwc3_gadget_ep_enable(dep, DWC3_DEPCFG_ACTION_INIT);
 	if (ret) {
-		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
+		dev_err(dwc->dev, "failed to enable %s: ret=%d DSTS=%08x GUSB2PHYCFG=%08x\n",
+			dep->name, ret, dwc3_readl(dwc, DWC3_DSTS),
+			dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)));
 		goto err0;
 	}
 
@@ -4400,14 +4411,18 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 	dep = dwc->eps[0];
 	ret = __dwc3_gadget_ep_enable(dep, DWC3_DEPCFG_ACTION_MODIFY);
 	if (ret) {
-		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
+		dev_err(dwc->dev, "failed to enable %s: ret=%d DSTS=%08x GUSB2PHYCFG=%08x\n",
+			dep->name, ret, dwc3_readl(dwc, DWC3_DSTS),
+			dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)));
 		return;
 	}
 
 	dep = dwc->eps[1];
 	ret = __dwc3_gadget_ep_enable(dep, DWC3_DEPCFG_ACTION_MODIFY);
 	if (ret) {
-		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
+		dev_err(dwc->dev, "failed to enable %s: ret=%d DSTS=%08x GUSB2PHYCFG=%08x\n",
+			dep->name, ret, dwc3_readl(dwc, DWC3_DSTS),
+			dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)));
 		return;
 	}
 

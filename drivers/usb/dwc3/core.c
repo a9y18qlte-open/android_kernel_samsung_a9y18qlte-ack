@@ -2646,7 +2646,9 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 			return ret;
 
 		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, true);
-		dwc3_gadget_resume(dwc);
+		ret = dwc3_gadget_resume(dwc);
+		if (ret)
+			goto err_core_exit;
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
@@ -2689,7 +2691,11 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		if (dwc->current_otg_role == DWC3_OTG_ROLE_HOST) {
 			dwc3_otg_host_init(dwc);
 		} else if (dwc->current_otg_role == DWC3_OTG_ROLE_DEVICE) {
-			dwc3_gadget_resume(dwc);
+			ret = dwc3_gadget_resume(dwc);
+			if (ret) {
+				dwc3_otg_exit(dwc);
+				goto err_core_exit;
+			}
 		}
 
 		break;
@@ -2704,6 +2710,10 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 	}
 
 	return 0;
+
+err_core_exit:
+	dwc3_core_exit(dwc);
+	return ret;
 }
 
 static int dwc3_runtime_checks(struct dwc3 *dwc)
