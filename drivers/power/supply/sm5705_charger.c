@@ -16,12 +16,16 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 
+#define SM5705_REG_INT1		0x00
+#define SM5705_REG_INTMSK1	0x04
+#define SM5705_NUM_IRQ_REGS	4
 #define SM5705_REG_STATUS1	0x08
 #define SM5705_REG_STATUS2	0x09
 #define SM5705_REG_STATUS3	0x0a
@@ -34,6 +38,7 @@
 #define STATUS1_VBUSPOK		BIT(0)
 #define STATUS1_VBUSUVLO	BIT(1)
 #define STATUS1_VBUSOVP		BIT(2)
+#define SM5705_VBUS_IRQS	GENMASK(2, 0)
 
 #define STATUS2_BATOVP		BIT(1)
 #define STATUS2_NOBAT		BIT(2)
@@ -88,6 +93,7 @@ struct sm5705_chg {
 	int chgtype;
 	int devt1;
 	int devt3;
+	u8 irq_mask;
 	u32 max_input_ma;
 	u32 max_charge_ma;
 	u32 charge_ma;
@@ -234,7 +240,7 @@ static void sm5705_chg_work(struct work_struct *work)
 {
 	struct sm5705_chg *chg = container_of(work, struct sm5705_chg, work.work);
 	enum power_supply_usb_type type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-	bool changed;
+	bool changed = false;
 	int s1;
 
 	mutex_lock(&chg->lock);
@@ -254,14 +260,36 @@ static void sm5705_chg_work(struct work_struct *work)
 			sm5705_chg_apply_cable(chg);
 		if (online && sm5705_chg_check_temp(chg))
 			changed = true;
-		mutex_unlock(&chg->lock);
-		if (changed)
-			power_supply_changed(chg->psy);
-	} else {
-		mutex_unlock(&chg->lock);
+	}
+	mutex_unlock(&chg->lock);
+
+	if (changed)
+		power_supply_changed(chg->psy);
+	if (s1 < 0 || (s1 & STATUS1_VBUSPOK) || chg->client->irq <= 0)
+		queue_delayed_work(system_freezable_wq, &chg->work,
+				   msecs_to_jiffies(SM5705_POLL_MS));
+}
+
+static irqreturn_t sm5705_chg_irq(int irq, void *data)
+{
+	struct sm5705_chg *chg = data;
+	struct device *dev = &chg->client->dev;
+	u8 status[SM5705_NUM_IRQ_REGS];
+	int ret;
+
+	ret = i2c_smbus_read_i2c_block_data(chg->client, SM5705_REG_INT1,
+					    sizeof(status), status);
+	if (ret != sizeof(status)) {
+		dev_err_ratelimited(dev, "failed to read IRQ status: %d\n", ret);
+		return IRQ_HANDLED;
 	}
 
-	schedule_delayed_work(&chg->work, msecs_to_jiffies(SM5705_POLL_MS));
+	if (status[0] & SM5705_VBUS_IRQS) {
+		pm_wakeup_event(dev, SM5705_POLL_MS);
+		mod_delayed_work(system_freezable_wq, &chg->work, 0);
+	}
+
+	return IRQ_HANDLED;
 }
 
 static int sm5705_chg_get_property(struct power_supply *psy,
@@ -406,12 +434,19 @@ static void sm5705_chg_unregister_muic(void *data)
 }
 
 
+static void sm5705_chg_restore_irq_mask(void *data)
+{
+	struct sm5705_chg *chg = data;
+
+	i2c_smbus_write_byte_data(chg->client, SM5705_REG_INTMSK1, chg->irq_mask);
+}
+
 static int sm5705_chg_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct power_supply_config cfg = { };
 	struct sm5705_chg *chg;
-	int id, cntl, ret;
+	int id, cntl, mask, ret;
 
 	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
 	if (!chg)
@@ -446,7 +481,28 @@ static int sm5705_chg_probe(struct i2c_client *client)
 	ret = devm_delayed_work_autocancel(dev, &chg->work, sm5705_chg_work);
 	if (ret)
 		return ret;
-	schedule_delayed_work(&chg->work, 0);
+	if (client->irq > 0) {
+		mask = sm5705_chg_read(chg, SM5705_REG_INTMSK1);
+		if (mask < 0)
+			return dev_err_probe(dev, mask, "failed to read IRQ mask\n");
+		chg->irq_mask = mask;
+
+		ret = devm_request_threaded_irq(dev, client->irq, NULL, sm5705_chg_irq,
+						IRQF_ONESHOT, "sm5705-charger", chg);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to request charger IRQ\n");
+
+		ret = devm_add_action_or_reset(dev, sm5705_chg_restore_irq_mask, chg);
+		if (ret)
+			return ret;
+
+		ret = i2c_smbus_write_byte_data(client, SM5705_REG_INTMSK1,
+						mask & ~SM5705_VBUS_IRQS);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to unmask VBUS IRQs\n");
+	}
+
+	queue_delayed_work(system_freezable_wq, &chg->work, 0);
 
 	return 0;
 }

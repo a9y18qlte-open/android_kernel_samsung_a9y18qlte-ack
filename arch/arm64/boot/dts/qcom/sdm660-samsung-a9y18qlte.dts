@@ -381,6 +381,14 @@
 		input-enable;
 	};
 
+	charger_int_default: charger-int-default-state {
+		pins = "gpio69";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	i2c_s2dos_default: i2c-s2dos-default-state {
 		pins = "gpio66", "gpio70";
 		function = "gpio";
@@ -1047,6 +1055,10 @@
 			compatible = "siliconmitus,sm5705-charger";
 			reg = <0x49>, <0x25>;
 			reg-names = "charger", "muic";
+			interrupts-extended = <&tlmm 69 IRQ_TYPE_LEVEL_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&charger_int_default>;
+			wakeup-source;
 		};
 	};
 
