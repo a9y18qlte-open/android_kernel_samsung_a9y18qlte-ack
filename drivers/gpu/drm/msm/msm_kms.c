@@ -339,6 +339,42 @@ err_msm_uninit:
 	return ret;
 }
 
+static int msm_kms_syscore_child(struct device *child, void *data)
+{
+	struct device *self = data;
+
+	if (child != self)
+		dev_pm_syscore_device(child, true);
+
+	return 0;
+}
+
+static int msm_kms_syscore_clear_child(struct device *child, void *data)
+{
+	struct device *self = data;
+
+	if (child != self)
+		dev_pm_syscore_device(child, false);
+
+	return 0;
+}
+
+static void msm_kms_hold_display(struct device *dev, bool hold)
+{
+	struct device *mdss = dev->parent;
+
+	if (!mdss)
+		return;
+
+	if (hold) {
+		device_for_each_child(mdss, dev, msm_kms_syscore_child);
+		dev_pm_syscore_device(mdss, true);
+	} else {
+		dev_pm_syscore_device(mdss, false);
+		device_for_each_child(mdss, dev, msm_kms_syscore_clear_child);
+	}
+}
+
 int msm_kms_pm_prepare(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
@@ -349,6 +385,7 @@ int msm_kms_pm_prepare(struct device *dev)
 
 	if (priv->doze_active) {
 		priv->pm_suspend_skipped = true;
+		msm_kms_hold_display(dev, true);
 		return 0;
 	}
 
@@ -366,6 +403,7 @@ void msm_kms_pm_complete(struct device *dev)
 
 	if (priv->pm_suspend_skipped) {
 		priv->pm_suspend_skipped = false;
+		msm_kms_hold_display(dev, false);
 		return;
 	}
 
