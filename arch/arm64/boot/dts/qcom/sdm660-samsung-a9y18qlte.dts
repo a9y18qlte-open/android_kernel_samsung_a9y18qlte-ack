@@ -396,6 +396,21 @@
 		bias-disable;
 	};
 
+	s2mm005_i2c_default: s2mm005-i2c-default-state {
+		pins = "gpio20", "gpio21";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	s2mm005_irq_default: s2mm005-irq-default-state {
+		pins = "gpio58";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	ts_int_default: ts-int-default-state {
 		pins = "gpio67";
 		function = "gpio";
@@ -1040,6 +1055,25 @@
 		fuel-gauge@71 {
 			compatible = "siliconmitus,sm5705-fuel-gauge";
 			reg = <0x71>;
+		};
+	};
+
+	i2c-usbpd {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 20 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 21 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&s2mm005_i2c_default>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		usbpd@33 {
+			compatible = "sec,s2mm005";
+			reg = <0x33>;
+			interrupts-extended = <&tlmm 58 IRQ_TYPE_EDGE_FALLING>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&s2mm005_irq_default>;
 		};
 	};
 
