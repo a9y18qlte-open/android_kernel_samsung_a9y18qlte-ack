@@ -4375,6 +4375,8 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	if (dwc->connected && dwc->gadget_ws)
+		__pm_stay_awake(dwc->gadget_ws);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4517,6 +4519,8 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
 		dwc3_suspend_gadget(dwc);
+		if (dwc->gadget_ws)
+			__pm_relax(dwc->gadget_ws);
 	}
 
 	dwc->link_state = next;
