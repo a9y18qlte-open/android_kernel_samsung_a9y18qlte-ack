@@ -5037,15 +5037,8 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 	int ret;
 
 	ret = dwc3_gadget_soft_disconnect(dwc);
-	/*
-	 * Attempt to reset the controller's state. Likely no
-	 * communication can be established until the host
-	 * performs a port reset.
-	 */
-	if (ret && dwc->softconnect) {
-		dwc3_gadget_soft_connect(dwc);
-		return -EAGAIN;
-	}
+	if (ret)
+		dev_warn(dwc->dev, "soft_disconnect timed out on suspend: %d\n", ret);
 
 	dwc3_disconnect_gadget_sleepable(dwc);
 
