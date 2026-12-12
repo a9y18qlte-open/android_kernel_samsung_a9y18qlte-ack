@@ -890,11 +890,32 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	bool wakeup = device_may_wakeup(dev);
+	bool suspended = qcom->is_suspended;
 	int ret;
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret)
 		return ret;
+
+	if (suspended && qcom->mode == USB_DR_MODE_PERIPHERAL && !qcom->edev &&
+	    device_property_read_bool(dev, "qcom,select-utmi-as-pipe-clk")) {
+		ret = reset_control_assert(qcom->resets);
+		if (ret) {
+			dev_err(dev, "failed to assert resets: %d\n", ret);
+			return ret;
+		}
+
+		usleep_range(10, 1000);
+
+		ret = reset_control_deassert(qcom->resets);
+		if (ret) {
+			dev_err(dev, "failed to deassert resets: %d\n", ret);
+			return ret;
+		}
+
+		dwc3_qcom_select_utmi_clk(qcom);
+		dwc3_qcom_vbus_override_enable(qcom, true);
+	}
 
 	qcom->pm_suspended = false;
 
