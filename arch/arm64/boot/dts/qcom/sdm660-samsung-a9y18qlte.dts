@@ -73,6 +73,16 @@
 			no-map;
 		};
 
+		qseecom_app_region: memory@86d00000 {
+			reg = <0x0 0x86d00000 0x0 0x2200000>;
+			no-map;
+		};
+
+		memory@88f00000 {
+			reg = <0x0 0x88f00000 0x0 0x600000>;
+			no-map;
+		};
+
 		ramoops@84d00000 {
 			compatible = "ramoops";
 			reg = <0x0 0x84d00000 0x0 0x100000>;
@@ -195,8 +205,13 @@
 	};
 };
 
+&tz_mem {
+	reg = <0x0 0x86200000 0x0 0xb00000>;
+};
+
 &{/firmware/scm} {
 	qcom,dload-mode = <&tcsr_boot_misc 0>;
+	qcom,qseecom-app-region = <&qseecom_app_region>;
 };
 
 &soc {

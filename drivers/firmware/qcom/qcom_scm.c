@@ -105,6 +105,7 @@ enum qcom_scm_qseecom_tz_svc {
 enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+	QSEECOM_TZ_CMD_APP_REGION_NOTIFY		= 5,
 };
 
 enum qcom_scm_qseecom_tz_cmd_info {
@@ -2055,6 +2056,49 @@ static void qcom_scm_qseecom_free(void *data)
 	platform_device_put(qseecom_dev);
 }
 
+static int qcom_scm_qseecom_register_app_region(struct device *dev)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_APP_MGR,
+		.cmd = QSEECOM_TZ_CMD_APP_REGION_NOTIFY,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL),
+		.allow_positive_status = true,
+	};
+	struct reserved_mem *region;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "qcom,qseecom-app-region"))
+		return 0;
+
+	struct device_node *node __free(device_node) =
+		of_parse_phandle(dev->of_node, "qcom,qseecom-app-region", 0);
+	if (!node || !of_property_read_bool(node, "no-map"))
+		return -EINVAL;
+
+	region = of_reserved_mem_lookup(node);
+	if (!region || !region->size)
+		return -EINVAL;
+
+	desc.args[0] = region->base;
+	desc.args[1] = region->size;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_err(dev, "qseecom: secure app region rejected with result %#llx\n",
+			res.result);
+		return -EIO;
+	}
+
+	dev_info(dev, "qseecom: registered secure app region at %pa (%pa bytes)\n",
+		 &region->base, &region->size);
+	return 0;
+}
+
 static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 {
 	struct platform_device *qseecom_dev;
@@ -2077,6 +2121,12 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 		return 0;
 
 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
+
+	ret = qcom_scm_qseecom_register_app_region(scm->dev);
+	if (ret) {
+		dev_warn(scm->dev, "qseecom: secure app region registration failed: %d\n", ret);
+		return 0;
+	}
 
 	if (!qcom_scm_qseecom_machine_is_allowed()) {
 		dev_info(scm->dev, "qseecom: untested machine, skipping\n");

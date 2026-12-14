@@ -210,6 +210,9 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 		res->result[2] = smc_res.a3;
 	}
 
+	if ((s32)smc_res.a0 > 0 && desc->allow_positive_status)
+		return 0;
+
 	return (long)smc_res.a0 ? qcom_scm_remap_error(smc_res.a0) : 0;
 
 }
