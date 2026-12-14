@@ -67,6 +67,17 @@
 		};
 	};
 
+	/* BLSP1 QUP3 and its SPI pins are owned by TrustZone. */
+	fingerprint {
+		compatible = "egistec,et516-secure";
+		reset-gpios = <&gpio_expander 15 GPIO_ACTIVE_LOW>;
+		power-gpios = <&gpio_expander 6 GPIO_ACTIVE_HIGH>;
+		drdy-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&fingerprint_idle>;
+		pinctrl-1 = <&fingerprint_active>;
+		pinctrl-names = "default", "active";
+	};
+
 	reserved-memory {
 		ss_plog@84b00000 {
 			reg = <0x0 0x84b00000 0x0 0x200000>;
@@ -375,6 +386,22 @@
 
 &tlmm {
 	gpio-reserved-ranges = <8 4>;
+
+	fingerprint_idle: fingerprint-idle-state {
+		pins = "gpio13";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	fingerprint_active: fingerprint-active-state {
+		pins = "gpio13";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
 
 	/* LDO for the digital mics; the stock machine driver drives it high at probe */
 	dmic-ldo-en-hog {
