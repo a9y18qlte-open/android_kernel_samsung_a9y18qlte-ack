@@ -67,6 +67,9 @@ struct qcom_scm_res {
 	u64 result[MAX_QCOM_SCM_RETS];
 };
 
+int qcom_scm_skeymast_init(struct device *dev);
+int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id);
+
 int qcom_scm_wait_for_wq_completion(u32 wq_ctx);
 int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
 

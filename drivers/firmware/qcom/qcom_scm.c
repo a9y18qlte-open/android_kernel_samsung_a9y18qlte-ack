@@ -82,6 +82,7 @@ enum qcom_scm_qseecom_result {
 	QSEECOM_RESULT_SUCCESS			= 0,
 	QSEECOM_RESULT_INCOMPLETE		= 1,
 	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
+	QSEECOM_RESULT_CALLBACK_REQUEST		= 3,
 	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
 };
 
@@ -2099,6 +2100,40 @@ static int qcom_scm_qseecom_register_app_region(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_QCOM_QSEECOM_SKEYMAST
+int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	int ret;
+
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	ret = __qcom_scm_qseecom_call(desc, &res);
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+	if (ret)
+		return ret;
+
+	if (res.result >= QSEECOM_RESULT_INCOMPLETE &&
+	    res.result <= QSEECOM_RESULT_CALLBACK_REQUEST) {
+		dev_warn(__scm->dev,
+			 "skeymast: QSEE requires callback, result %#llx type %#llx data %#llx\n",
+			 res.result, res.resp_type, res.data);
+		return -EINPROGRESS;
+	}
+
+	if (res.result != QSEECOM_RESULT_SUCCESS)
+		return -EIO;
+
+	if (app_id) {
+		if (res.resp_type != QSEECOM_SCM_RES_APP_ID || !res.data || res.data > U32_MAX)
+			return -EPROTO;
+
+		*app_id = res.data;
+	}
+
+	return 0;
+}
+#endif
+
 static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 {
 	struct platform_device *qseecom_dev;
@@ -2126,6 +2161,15 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 	if (ret) {
 		dev_warn(scm->dev, "qseecom: secure app region registration failed: %d\n", ret);
 		return 0;
+	}
+
+	if (IS_ENABLED(CONFIG_QCOM_QSEECOM_SKEYMAST) &&
+	    of_machine_is_compatible("samsung,a9y18qlte") &&
+	    of_property_present(scm->dev->of_node, "qcom,qseecom-app-region")) {
+		ret = qcom_scm_skeymast_init(scm->dev);
+		if (ret)
+			dev_warn(scm->dev, "qseecom: skeymast transport registration failed: %d\n",
+				 ret);
 	}
 
 	if (!qcom_scm_qseecom_machine_is_allowed()) {

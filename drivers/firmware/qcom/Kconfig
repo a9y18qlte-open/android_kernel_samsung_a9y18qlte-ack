@@ -58,6 +58,13 @@ config QCOM_QSEECOM
 
 	  Select Y here to enable the QSEECOM interface driver.
 
+config QCOM_QSEECOM_SKEYMAST
+	bool "Samsung skeymast QSEECOM transport"
+	depends on QCOM_QSEECOM
+	help
+	  Register a character device for the signed Samsung skeymast trusted
+	  application on the Galaxy A9 (2018).
+
 config QCOM_QSEECOM_UEFISECAPP
 	bool "Qualcomm SEE UEFI Secure App client driver"
 	depends on QCOM_QSEECOM
