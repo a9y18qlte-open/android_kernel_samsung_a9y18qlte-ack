@@ -670,6 +670,13 @@ config PKVM_IOMMU_TEMPLATE
 
 		Say N here unless you know what you are doing.
 
+config ET516_SECURE
+	bool "Egis ET516 TrustZone fingerprint sensor controls"
+	depends on ARM64 && OF && GPIOLIB && PINCTRL && PM_SLEEP
+	help
+	  Expose the GPIO, IRQ and wake controls used by Samsung's fingerprint
+	  HAL when TrustZone owns the sensor's SPI bus.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
