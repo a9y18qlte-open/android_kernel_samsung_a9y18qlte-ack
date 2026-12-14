@@ -10,6 +10,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
+#include <uapi/linux/qcom_fingerprint.h>
 #include <uapi/linux/qcom_skeymast.h>
 
 #include "qcom_scm.h"
@@ -27,6 +28,16 @@
 
 static DEFINE_MUTEX(skeymast_lock);
 static struct qcom_tzmem_pool *skeymast_pool;
+static struct qcom_tzmem_pool *fingerprint_firmware_pool;
+static struct qcom_tzmem_pool *fingerprint_io_pool;
+static u32 fingerprint_dualfp_id;
+static u32 fingerprint_authhat_id;
+static bool fingerprint_common_loaded;
+
+struct fingerprint_session {
+	u32 app_id;
+	bool skeymast_authhat;
+};
 static bool common_loaded;
 static bool stopped_on_listener;
 static u32 skeymast_app_id;
@@ -45,7 +56,7 @@ static ssize_t skeymast_read_firmware(const char *path, void *dest, size_t room)
 	return size;
 }
 
-static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id)
+static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id, bool is_64_bit)
 {
 	struct qcom_scm_desc desc = {
 		.owner = QSEE_OWNER_OS,
@@ -54,10 +65,12 @@ static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id)
 		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL),
 		.allow_positive_status = true,
 	};
-	void *image __free(qcom_tzmem) = qcom_tzmem_alloc(skeymast_pool,
+	struct qcom_tzmem_pool *pool = is_64_bit ? fingerprint_firmware_pool : skeymast_pool;
+	void *image __free(qcom_tzmem) = qcom_tzmem_alloc(pool,
 							 SKEYMAST_IMAGE_SIZE,
 							 GFP_KERNEL);
 	const struct elf32_hdr *elf32 = image;
+	const struct elf64_hdr *elf64 = image;
 	const u8 *ident = image;
 	char path[96];
 	phys_addr_t phys;
@@ -79,13 +92,23 @@ static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id)
 	    ident[EI_DATA] != ELFDATA2LSB)
 		return -ENOEXEC;
 
-	header_size = sizeof(struct elf32_phdr);
-	if (metadata_size < sizeof(*elf32) || ident[EI_CLASS] != ELFCLASS32 ||
-	    le16_to_cpu(elf32->e_machine) != EM_ARM ||
-	    le16_to_cpu(elf32->e_phentsize) != header_size)
-		return -ENOEXEC;
-	segments = le16_to_cpu(elf32->e_phnum);
-	first_header = le32_to_cpu(elf32->e_phoff);
+	if (is_64_bit) {
+		header_size = sizeof(struct elf64_phdr);
+		if (metadata_size < sizeof(*elf64) || ident[EI_CLASS] != ELFCLASS64 ||
+		    le16_to_cpu(elf64->e_machine) != EM_AARCH64 ||
+		    le16_to_cpu(elf64->e_phentsize) != header_size)
+			return -ENOEXEC;
+		segments = le16_to_cpu(elf64->e_phnum);
+		first_header = le64_to_cpu(elf64->e_phoff);
+	} else {
+		header_size = sizeof(struct elf32_phdr);
+		if (metadata_size < sizeof(*elf32) || ident[EI_CLASS] != ELFCLASS32 ||
+		    le16_to_cpu(elf32->e_machine) != EM_ARM ||
+		    le16_to_cpu(elf32->e_phentsize) != header_size)
+			return -ENOEXEC;
+		segments = le16_to_cpu(elf32->e_phnum);
+		first_header = le32_to_cpu(elf32->e_phoff);
+	}
 
 	if (!segments || segments > 100 || first_header > metadata_size ||
 	    segments * header_size > metadata_size - first_header)
@@ -122,7 +145,7 @@ static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id)
 
 static int skeymast_load(const char *name, u32 command, u32 *app_id)
 {
-	return qsee_load_signed_app(name, command, app_id);
+	return qsee_load_signed_app(name, command, app_id, false);
 }
 
 static int skeymast_start(void)
@@ -264,6 +287,262 @@ static struct miscdevice skeymast_misc = {
 	.mode = 0600,
 };
 
+static int fingerprint_start(struct file *file, unsigned long arg)
+{
+	struct fingerprint_session *session = file->private_data;
+	const char *name;
+	u32 app, *app_id;
+	int ret;
+
+	if (session->app_id)
+		return -EALREADY;
+	if (get_user(app, (u32 __user *)arg))
+		return -EFAULT;
+
+	switch (app) {
+	case QCOM_FINGERPRINT_DUALFP:
+		name = "dualfp";
+		app_id = &fingerprint_dualfp_id;
+		break;
+	case QCOM_FINGERPRINT_AUTHHAT:
+		name = "authhat";
+		app_id = &fingerprint_authhat_id;
+		break;
+	case QCOM_FINGERPRINT_SKEYMAST_AUTHHAT:
+		ret = skeymast_start();
+		if (ret)
+			return ret;
+		session->app_id = skeymast_app_id;
+		session->skeymast_authhat = true;
+		return 0;
+	default:
+		return -ENOENT;
+	}
+
+	if (!fingerprint_common_loaded) {
+		ret = qsee_load_signed_app("cmnlib64", QSEE_LOAD_COMMON, NULL, true);
+		if (ret)
+			return ret;
+		fingerprint_common_loaded = true;
+	}
+
+	if (!*app_id) {
+		ret = qsee_load_signed_app(name, QSEE_APP_START, app_id, true);
+		if (ret)
+			return ret;
+	}
+
+	session->app_id = *app_id;
+	return 0;
+}
+
+/*
+ * The stock fingerprint HAL uses this single in-place skeymast operation
+ * to transfer a wrapped key to authhat. Reconstruct the exact request so
+ * the fingerprint client cannot choose other commands or recipients.
+ */
+static int fingerprint_prepare_authhat(u8 *buffer,
+				       const struct qcom_fingerprint_exchange *exchange)
+{
+	static const char recipient[8] = "authhat";
+
+	if (exchange->request_size != 0x14080 || exchange->response_size != 0x40)
+		return -EINVAL;
+
+	if (get_unaligned_le32(buffer) != 0x203 ||
+	    get_unaligned_le32(buffer + 4) != sizeof(recipient) ||
+	    get_unaligned_le32(buffer + 8) != 0xa000 ||
+	    memcmp(buffer + 16, recipient, sizeof(recipient)))
+		return -EPERM;
+
+	memzero_explicit(buffer, exchange->request_size);
+	put_unaligned_le32(0x203, buffer);
+	put_unaligned_le32(sizeof(recipient), buffer + 4);
+	put_unaligned_le32(0xa000, buffer + 8);
+	memcpy(buffer + 16, recipient, sizeof(recipient));
+
+	return 0;
+}
+
+static long fingerprint_exchange(struct file *file, unsigned long arg)
+{
+	const struct fingerprint_session *session = file->private_data;
+	struct qcom_fingerprint_exchange exchange;
+	struct qcom_scm_desc desc = {
+		.owner = QSEE_OWNER_APPS,
+		.cmd = QSEE_APP_SEND_SGLIST,
+		.arginfo = QCOM_SCM_ARGS(7, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL,
+					QCOM_SCM_RW, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL),
+		.allow_positive_status = true,
+	};
+	u8 *buffer __free(qcom_tzmem) = NULL;
+	size_t response_offset, sgl_offset, size;
+	phys_addr_t phys;
+	int ret;
+
+	if (!session->app_id)
+		return -ENOTCONN;
+	if (copy_from_user(&exchange, (void __user *)arg, sizeof(exchange)))
+		return -EFAULT;
+	if (!exchange.request_size || !exchange.response_size ||
+	    exchange.request_size > QCOM_FINGERPRINT_BUFFER_SIZE ||
+	    exchange.response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
+		return -EINVAL;
+
+	response_offset = ALIGN(exchange.request_size, 64);
+	if (response_offset + exchange.response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
+		return -EINVAL;
+
+	sgl_offset = PAGE_ALIGN(response_offset + exchange.response_size);
+	size = sgl_offset + PAGE_SIZE;
+	buffer = qcom_tzmem_alloc(fingerprint_io_pool, size, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+
+	memset(buffer, 0, size);
+	phys = qcom_tzmem_to_phys(buffer);
+	if (!phys || phys + size - 1 > U32_MAX) {
+		ret = -EFAULT;
+		goto clear;
+	}
+
+	if (copy_from_user(buffer, u64_to_user_ptr(exchange.request), exchange.request_size)) {
+		ret = -EFAULT;
+		goto clear;
+	}
+
+	if (session->skeymast_authhat) {
+		ret = fingerprint_prepare_authhat(buffer, &exchange);
+		if (ret)
+			goto clear;
+	} else if (copy_from_user(buffer + response_offset,
+				  u64_to_user_ptr(exchange.response), exchange.response_size)) {
+		ret = -EFAULT;
+		goto clear;
+	}
+
+	desc.args[0] = session->app_id;
+	desc.args[1] = phys;
+	desc.args[2] = exchange.request_size;
+	desc.args[3] = phys + response_offset;
+	desc.args[4] = exchange.response_size;
+	desc.args[5] = phys + sgl_offset;
+	desc.args[6] = SKEYMAST_SGLIST_SIZE;
+	dma_wmb();
+	ret = qcom_scm_skeymast_call(&desc, NULL);
+
+	if (ret == -EINPROGRESS) {
+		stopped_on_listener = true;
+		retain_and_null_ptr(buffer);
+		return ret;
+	}
+	if (ret)
+		goto clear;
+
+	dma_rmb();
+	if (copy_to_user(u64_to_user_ptr(exchange.request), buffer, exchange.request_size) ||
+	    copy_to_user(u64_to_user_ptr(exchange.response), buffer + response_offset,
+			 exchange.response_size))
+		ret = -EFAULT;
+
+clear:
+	memzero_explicit(buffer, size);
+	return ret;
+}
+
+static long fingerprint_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int ret;
+
+	if (mutex_lock_interruptible(&skeymast_lock))
+		return -ERESTARTSYS;
+
+	if (stopped_on_listener) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	switch (cmd) {
+	case QCOM_FINGERPRINT_START:
+		ret = fingerprint_start(file, arg);
+		break;
+	case QCOM_FINGERPRINT_EXCHANGE:
+		ret = fingerprint_exchange(file, arg);
+		break;
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+out:
+	mutex_unlock(&skeymast_lock);
+	return ret;
+}
+
+static int fingerprint_open(struct inode *inode, struct file *file)
+{
+	struct fingerprint_session *session;
+
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session)
+		return -ENOMEM;
+
+	file->private_data = session;
+	return nonseekable_open(inode, file);
+}
+
+static int fingerprint_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
+static const struct file_operations fingerprint_fops = {
+	.owner = THIS_MODULE,
+	.open = fingerprint_open,
+	.release = fingerprint_release,
+	.unlocked_ioctl = fingerprint_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice fingerprint_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "qcom_fingerprint",
+	.fops = &fingerprint_fops,
+	.mode = 0600,
+};
+
+static void fingerprint_register(struct device *dev)
+{
+	const struct qcom_tzmem_pool_config firmware_config = {
+		.policy = QCOM_TZMEM_POLICY_ON_DEMAND,
+		.max_size = SKEYMAST_IMAGE_SIZE,
+	};
+	const struct qcom_tzmem_pool_config io_config = {
+		.policy = QCOM_TZMEM_POLICY_STATIC,
+		.initial_size = QCOM_FINGERPRINT_BUFFER_SIZE + PAGE_SIZE,
+	};
+	int ret;
+
+	fingerprint_firmware_pool = devm_qcom_tzmem_pool_new(dev, &firmware_config);
+	if (IS_ERR(fingerprint_firmware_pool)) {
+		dev_warn(dev, "fingerprint firmware pool failed: %ld\n",
+			 PTR_ERR(fingerprint_firmware_pool));
+		return;
+	}
+
+	fingerprint_io_pool = devm_qcom_tzmem_pool_new(dev, &io_config);
+	if (IS_ERR(fingerprint_io_pool)) {
+		dev_warn(dev, "fingerprint I/O pool failed: %ld\n",
+			 PTR_ERR(fingerprint_io_pool));
+		return;
+	}
+
+	fingerprint_misc.parent = dev;
+	ret = misc_register(&fingerprint_misc);
+	if (ret)
+		dev_warn(dev, "fingerprint QSEE device registration failed: %d\n", ret);
+}
+
 int qcom_scm_skeymast_init(struct device *dev)
 {
 	const struct qcom_tzmem_pool_config config = {
@@ -295,5 +574,6 @@ int qcom_scm_skeymast_init(struct device *dev)
 	if (ret)
 		return ret;
 
+	fingerprint_register(dev);
 	return 0;
 }
