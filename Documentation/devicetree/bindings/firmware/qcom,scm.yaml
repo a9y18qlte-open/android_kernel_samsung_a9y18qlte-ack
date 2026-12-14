@@ -115,6 +115,12 @@ properties:
       Phandle to the memory region reserved for the shared memory bridge to TZ.
     maxItems: 1
 
+  qcom,qseecom-app-region:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Reserved memory with no-map that the kernel registers with QSEE for
+      loading secure applications on platforms where firmware requires it.
+
   qcom,sdi-enabled:
     description:
       Indicates that the SDI (Secure Debug Image) has been enabled by TZ
