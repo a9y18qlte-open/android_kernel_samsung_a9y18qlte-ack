@@ -141,5 +141,38 @@ CONFIG_VIDEO_QCOM_VENUS=m
 CONFIG_QCOM_FASTRPC=m
 CONFIG_DMABUF_HEAPS_SYSTEM=y
 CONFIG_TYPEC_S2MM005=y
+CONFIG_ZSMALLOC=y
+CONFIG_ZRAM=y
 CONFIG_QCOM_IPA_LEGACY=m
 CONFIG_RMNET=m
+
+# Drop unused gki_defconfig modules so /vendor/lib/modules stays clean
+# CONFIG_KUNIT is not set
+# CONFIG_IKHEADERS is not set
+# CONFIG_TIPC is not set
+# CONFIG_L2TP is not set
+# CONFIG_6LOWPAN is not set
+# CONFIG_IEEE802154 is not set
+# CONFIG_MAC802154 is not set
+# CONFIG_VIRTIO_VSOCKETS is not set
+# CONFIG_BT_HCIBTSDIO is not set
+# CONFIG_NET_9P is not set
+# CONFIG_GNSS is not set
+# CONFIG_VIRTIO_BLK is not set
+# CONFIG_OPEN_DICE is not set
+# CONFIG_VCPU_STALL_DETECTOR is not set
+# CONFIG_MACSEC is not set
+# CONFIG_PPTP is not set
+# CONFIG_PPPOL2TP is not set
+# CONFIG_WWAN is not set
+# CONFIG_VIRTIO_CONSOLE is not set
+# CONFIG_HW_RANDOM_CCTRNG is not set
+# CONFIG_USB_MON is not set
+# CONFIG_USB_ACM is not set
+# CONFIG_USB_SERIAL is not set
+# CONFIG_MTK_GZVM is not set
+# CONFIG_VIRTIO_PCI is not set
+# CONFIG_VIRTIO_BALLOON is not set
+# CONFIG_DWC_PCIE_PMU is not set
+# CONFIG_USB4 is not set
+# CONFIG_CORESIGHT is not set
