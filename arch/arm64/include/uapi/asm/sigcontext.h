@@ -78,7 +78,11 @@ struct fpsimd_context {
 	struct _aarch64_ctx head;
 	__u32 fpsr;
 	__u32 fpcr;
+#ifdef __aarch64__
 	__u128 vregs[32];
+#else
+	__u64 vregs[64];
+#endif
 };
 
 /*
