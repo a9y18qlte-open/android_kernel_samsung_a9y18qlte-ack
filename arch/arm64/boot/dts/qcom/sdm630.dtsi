@@ -2770,6 +2770,7 @@
 
 						q6voicedai: dais {
 							compatible = "qcom,q6voice-dais";
+							iommus = <&lpass_smmu 1>;
 							#address-cells = <1>;
 							#size-cells = <0>;
 							#sound-dai-cells = <1>;
