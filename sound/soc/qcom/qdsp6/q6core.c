@@ -75,6 +75,7 @@ struct q6core {
 };
 
 static struct q6core *g_core;
+static DEFINE_MUTEX(g_core_mutex);
 
 static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
@@ -274,8 +275,11 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 	int i;
 	int ret = -ENOTSUPP;
 
-	if (!g_core || !ainfo)
+	mutex_lock(&g_core_mutex);
+	if (!g_core || !ainfo) {
+		mutex_unlock(&g_core_mutex);
 		return 0;
+	}
 
 	mutex_lock(&g_core->lock);
 	if (!g_core->is_version_requested) {
@@ -313,6 +317,7 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 	}
 
 	mutex_unlock(&g_core->lock);
+	mutex_unlock(&g_core_mutex);
 
 	return ret;
 }
@@ -381,8 +386,11 @@ int q6core_register_topologies(phys_addr_t paddr, u32 size)
 	u32 map_handle;
 	int rc;
 
-	if (!g_core)
+	mutex_lock(&g_core_mutex);
+	if (!g_core) {
+		mutex_unlock(&g_core_mutex);
 		return -ENODEV;
+	}
 
 	mutex_lock(&g_core->lock);
 
@@ -439,6 +447,7 @@ int q6core_register_topologies(phys_addr_t paddr, u32 size)
 
 unlock:
 	mutex_unlock(&g_core->lock);
+	mutex_unlock(&g_core_mutex);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(q6core_register_topologies);
@@ -453,8 +462,11 @@ bool q6core_is_adsp_ready(void)
 	unsigned long  timeout;
 	bool ret = false;
 
-	if (!g_core)
+	mutex_lock(&g_core_mutex);
+	if (!g_core) {
+		mutex_unlock(&g_core_mutex);
 		return false;
+	}
 
 	mutex_lock(&g_core->lock);
 	timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
@@ -471,21 +483,28 @@ bool q6core_is_adsp_ready(void)
 	}
 
 	mutex_unlock(&g_core->lock);
+	mutex_unlock(&g_core_mutex);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
 
 static int q6core_probe(struct apr_device *adev)
 {
-	g_core = kzalloc(sizeof(*g_core), GFP_KERNEL);
-	if (!g_core)
+	struct q6core *core;
+
+	core = kzalloc(sizeof(*core), GFP_KERNEL);
+	if (!core)
 		return -ENOMEM;
 
-	dev_set_drvdata(&adev->dev, g_core);
+	dev_set_drvdata(&adev->dev, core);
 
-	mutex_init(&g_core->lock);
-	g_core->adev = adev;
-	init_waitqueue_head(&g_core->wait);
+	mutex_init(&core->lock);
+	core->adev = adev;
+	init_waitqueue_head(&core->wait);
+
+	mutex_lock(&g_core_mutex);
+	g_core = core;
+	mutex_unlock(&g_core_mutex);
 	return 0;
 }
 
@@ -493,12 +512,15 @@ static void q6core_exit(struct apr_device *adev)
 {
 	struct q6core *core = dev_get_drvdata(&adev->dev);
 
+	mutex_lock(&g_core_mutex);
+	g_core = NULL;
+	mutex_unlock(&g_core_mutex);
+
 	if (core->fwk_version_supported)
 		kfree(core->fwk_version);
 	if (core->get_version_supported)
 		kfree(core->svc_version);
 
-	g_core = NULL;
 	kfree(core);
 }
 
