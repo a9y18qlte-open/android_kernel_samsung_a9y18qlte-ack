@@ -481,6 +481,10 @@
 	status = "okay";
 };
 
+&adreno_gpu_zap {
+	firmware-name = "ap/image/a512_zap.mdt";
+};
+
 &blsp_i2c4 {
 	status = "okay";
 
