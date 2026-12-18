@@ -87,6 +87,7 @@ static struct {
 };
 
 static struct miscdevice q6voice_cal_misc;
+static struct device *q6voice_cal_dev;
 
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
@@ -140,7 +141,7 @@ static void q6voice_register_cal(struct q6voice_path *p)
 		q6voice_cal.memtable->blk_lsw = lower_32_bits(sid_buf_paddr);
 		q6voice_cal.memtable->blk_msw = upper_32_bits(sid_buf_paddr);
 		q6voice_cal.memtable->blk_size = PAGE_ALIGN(e->data_size);
-		dma_sync_single_for_device(q6voice_cal_misc.this_device,
+		dma_sync_single_for_device(q6voice_cal_dev,
 					   q6voice_cal.memtable_paddr,
 					   sizeof(*q6voice_cal.memtable),
 					   DMA_TO_DEVICE);
@@ -436,6 +437,33 @@ out:
 }
 EXPORT_SYMBOL_GPL(q6voice_stop);
 
+static void q6voice_cal_release(void)
+{
+	struct device *dev = q6voice_cal_dev;
+	int i;
+
+	if (!dev)
+		return;
+
+	for (i = 0; i < Q6VOICE_CAL_MAX; i++) {
+		struct q6voice_cal_entry *e = &q6voice_cal.entries[i];
+
+		if (e->vaddr) {
+			dma_unmap_single(dev, e->paddr, e->alloc_size, DMA_TO_DEVICE);
+			free_pages_exact(e->vaddr, e->alloc_size);
+			e->vaddr = NULL;
+			e->alloc_size = 0;
+			e->valid = false;
+		}
+	}
+	if (q6voice_cal.memtable) {
+		dma_unmap_single(dev, q6voice_cal.memtable_paddr, PAGE_SIZE, DMA_TO_DEVICE);
+		free_pages_exact(q6voice_cal.memtable, PAGE_SIZE);
+		q6voice_cal.memtable = NULL;
+	}
+	q6voice_cal_dev = NULL;
+}
+
 static void q6voice_free(void *data)
 {
 	struct q6voice *v = data;
@@ -444,6 +472,8 @@ static void q6voice_free(void *data)
 	mutex_lock(&q6voice_cal_lock);
 	if (q6voice_cal.voice == v)
 		q6voice_cal.voice = NULL;
+	if (q6voice_cal_dev == v->dev)
+		q6voice_cal_release();
 	mutex_unlock(&q6voice_cal_lock);
 
 	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
@@ -499,6 +529,8 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_2, bool cvd_v2_3)
 
 	mutex_lock(&q6voice_cal_lock);
 	q6voice_cal.voice = v;
+	if (!q6voice_cal_dev)
+		q6voice_cal_dev = dev;
 	mutex_unlock(&q6voice_cal_lock);
 
 	return v;
@@ -553,14 +585,19 @@ void q6voice_set_topology(struct q6voice *v, enum q6voice_path_type path,
 }
 EXPORT_SYMBOL_GPL(q6voice_set_topology);
 
-static struct miscdevice q6voice_cal_misc;
 
 static int q6voice_cal_set_blob(struct q6voice_cal_blob_uapi __user *arg)
 {
 	struct q6voice_cal_blob_uapi req;
 	struct q6voice_cal_entry *e;
-	struct device *dev = q6voice_cal_misc.this_device;
+	struct device *dev;
 	u32 alloc_sz;
+
+	mutex_lock(&q6voice_cal_lock);
+	dev = q6voice_cal_dev;
+	mutex_unlock(&q6voice_cal_lock);
+	if (!dev)
+		return -ENODEV;
 
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
@@ -860,24 +897,8 @@ module_init(q6voice_init);
 
 static void __exit q6voice_exit(void)
 {
-	struct device *dev = q6voice_cal_misc.this_device;
-	int i;
-
 	mutex_lock(&q6voice_cal_lock);
-	for (i = 0; i < Q6VOICE_CAL_MAX; i++) {
-		struct q6voice_cal_entry *e = &q6voice_cal.entries[i];
-
-		if (e->vaddr) {
-			dma_unmap_single(dev, e->paddr, e->alloc_size, DMA_TO_DEVICE);
-			free_pages_exact(e->vaddr, e->alloc_size);
-			e->vaddr = NULL;
-		}
-	}
-	if (q6voice_cal.memtable) {
-		dma_unmap_single(dev, q6voice_cal.memtable_paddr, PAGE_SIZE, DMA_TO_DEVICE);
-		free_pages_exact(q6voice_cal.memtable, PAGE_SIZE);
-		q6voice_cal.memtable = NULL;
-	}
+	q6voice_cal_release();
 	mutex_unlock(&q6voice_cal_lock);
 	misc_deregister(&q6voice_cal_misc);
 }
