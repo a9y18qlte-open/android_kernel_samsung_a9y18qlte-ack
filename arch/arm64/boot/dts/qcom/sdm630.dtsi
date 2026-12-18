@@ -1262,6 +1262,8 @@
 			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
 			clock-names = "core";
 
+			iommus = <&anoc2_smmu 0x19c0>;
+
 			interconnects = <&a2noc MASTER_IPA &bimc SLAVE_EBI>,
 					<&a2noc MASTER_IPA &snoc SLAVE_IMEM>,
 					<&gnoc MASTER_APSS_PROC &snoc SLAVE_IPA>;
