@@ -1013,7 +1013,7 @@ static int a96t3x6_load_fw_kernel(struct a96t3x6_data *data)
 {
 	int ret = 0;
 
-	ret = request_firmware(&data->firm_data_bin,
+	ret = request_firmware_direct(&data->firm_data_bin,
 		data->fw_path, &data->client->dev);
 	if (ret) {
 		SENSOR_ERR("request_firmware fail.\n");
