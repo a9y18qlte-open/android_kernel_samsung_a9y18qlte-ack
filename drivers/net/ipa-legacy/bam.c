@@ -309,6 +309,7 @@ static void bam_channel_teardown_one(struct ipa_dma *ipa_dma, u32 channel_id)
 	if (!channel->ipa_dma)
 		return;		/* Ignore uninitialized channels */
 
+	napi_disable(&channel->napi);
 	netif_napi_del(&channel->napi);
 }
 
