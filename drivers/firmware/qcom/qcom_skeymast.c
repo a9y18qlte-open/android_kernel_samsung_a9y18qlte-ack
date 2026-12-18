@@ -47,8 +47,8 @@ static ssize_t skeymast_read_firmware(const char *path, void *dest, size_t room)
 	void *firmware = NULL;
 	ssize_t size;
 
-	size = kernel_read_file_from_path_initns(path, 0, &firmware, room, NULL,
-						READING_FIRMWARE);
+	size = kernel_read_file_from_path(path, 0, &firmware, room, NULL,
+					 READING_FIRMWARE);
 	if (size > 0)
 		memcpy(dest, firmware, size);
 	vfree(firmware);
