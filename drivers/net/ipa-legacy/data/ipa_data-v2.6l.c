@@ -84,6 +84,7 @@ static const struct ipa_dma_endpoint_data ipa_endpoint_data[] = {
 		.endpoint	= {
 			.config = {
 				.aggregation	= true,
+				.checksum	= true,
 				.qmap		= true,
 				.rx = {
 					.buffer_size	= 16384,
