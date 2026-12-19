@@ -70,6 +70,17 @@ static const struct v4l2_rect imx576_active_area = {
 	.height = 4312,
 };
 
+struct imx576_mode {
+	u32 width;
+	u32 height;
+	bool binned;
+};
+
+static const struct imx576_mode imx576_modes[] = {
+	{ .width = 5760, .height = 4312, .binned = false },
+	{ .width = 2880, .height = 2154, .binned = true },
+};
+
 static const char * const imx576_supply_names[] = {
 	"vana",		/* Analog Power */
 	"vif",		/* Interface Power */
@@ -418,12 +429,16 @@ static int imx576_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx576 *imx576 = to_imx576(sd);
+	const struct imx576_mode *mode;
 	struct v4l2_mbus_framefmt *format;
 	struct v4l2_rect *crop;
 	int ret;
 
-	fmt->format.width = imx576_active_area.width;
-	fmt->format.height = imx576_active_area.height;
+	mode = v4l2_find_nearest_size(imx576_modes, ARRAY_SIZE(imx576_modes),
+				      width, height, fmt->format.width,
+				      fmt->format.height);
+	fmt->format.width = mode->width;
+	fmt->format.height = mode->height;
 	fmt->format.code = imx576_mbus_codes[0];
 	fmt->format.field = V4L2_FIELD_NONE;
 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
@@ -439,10 +454,20 @@ static int imx576_set_pad_format(struct v4l2_subdev *sd,
 	*crop = imx576_active_area;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
-		u32 vblank_def = IMX576_VBLANK_DEF - imx576_active_area.height;
+		u32 vblank_def = IMX576_VBLANK_DEF - mode->height;
+		u32 hblank = IMX576_LINE_LENGTH - mode->width;
 
 		ret = __v4l2_ctrl_modify_range(imx576->vblank, vblank_def,
 					       IMX576_VBLANK_MAX, 1, vblank_def);
+		if (ret)
+			return ret;
+
+		ret = __v4l2_ctrl_s_ctrl(imx576->vblank, vblank_def);
+		if (ret)
+			return ret;
+
+		ret = __v4l2_ctrl_modify_range(imx576->hblank, hblank, hblank,
+					       1, hblank);
 		if (ret)
 			return ret;
 	}
@@ -479,15 +504,15 @@ static int imx576_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fsize)
 {
-	if (fsize->index > 0)
+	if (fsize->index >= ARRAY_SIZE(imx576_modes))
 		return -EINVAL;
 
 	if (fsize->code != imx576_mbus_codes[0])
 		return -EINVAL;
 
-	fsize->min_width = imx576_active_area.width;
+	fsize->min_width = imx576_modes[fsize->index].width;
 	fsize->max_width = fsize->min_width;
-	fsize->min_height = imx576_active_area.height;
+	fsize->min_height = imx576_modes[fsize->index].height;
 	fsize->max_height = fsize->min_height;
 
 	return 0;
@@ -498,11 +523,14 @@ static int imx576_set_window(struct imx576 *imx576,
 {
 	const struct v4l2_rect *crop;
 	const struct v4l2_mbus_framefmt *format;
+	bool binned;
 	int ret = 0;
 	s32 x_start, y_start;
+	u32 height;
 
 	crop = v4l2_subdev_state_get_crop(state, 0);
 	format = v4l2_subdev_state_get_format(state, 0);
+	binned = format->width < crop->width;
 
 	/* Line length */
 	cci_write(imx576->regmap, CCS_R_LINE_LENGTH_PCK, IMX576_LINE_LENGTH,
@@ -511,17 +539,34 @@ static int imx576_set_window(struct imx576 *imx576,
 	/* Imaging area */
 	x_start = crop->left - imx576_active_area.left;
 	y_start = crop->top - imx576_active_area.top;
+	height = crop->height;
+	if (binned) {
+		y_start += 2;
+		height = format->height * 2;
+	}
 	cci_write(imx576->regmap, CCS_R_X_ADDR_START, x_start, &ret);
 	cci_write(imx576->regmap, CCS_R_Y_ADDR_START, y_start, &ret);
 	cci_write(imx576->regmap, CCS_R_X_ADDR_END, x_start + crop->width - 1,
 		  &ret);
-	cci_write(imx576->regmap, CCS_R_Y_ADDR_END, y_start + crop->height - 1,
+	cci_write(imx576->regmap, CCS_R_Y_ADDR_END, y_start + height - 1,
 		  &ret);
 
 	/* Binning */
-	cci_write(imx576->regmap, CCS_R_BINNING_MODE, 0x00, &ret);
-	cci_write(imx576->regmap, CCS_R_BINNING_TYPE, 0x11, &ret);
-	cci_write(imx576->regmap, CCS_R_BINNING_WEIGHTING, 0x0a, &ret);
+	cci_write(imx576->regmap, CCS_R_BINNING_MODE, binned, &ret);
+	cci_write(imx576->regmap, CCS_R_BINNING_TYPE, binned ? 0x22 : 0x11,
+		  &ret);
+	cci_write(imx576->regmap, CCS_R_BINNING_WEIGHTING, binned ? 0x08 : 0x0a,
+		  &ret);
+	cci_write(imx576->regmap, CCI_REG8(0x3246), binned ? 0x81 : 0x01, &ret);
+	cci_write(imx576->regmap, CCI_REG8(0x3247), binned ? 0x81 : 0x01, &ret);
+	cci_write(imx576->regmap, CCI_REG8(0x3620), binned ? 0x00 : 0x01, &ret);
+	cci_write(imx576->regmap, CCS_R_SINGLE_DEFECT_CORRECT_EN,
+		  binned ? 0 : CCS_SINGLE_DEFECT_CORRECT_EN_ENABLE, &ret);
+	cci_write(imx576->regmap, CCI_REG8(0x3f14), 0x01, &ret);
+	cci_write(imx576->regmap, CCI_REG16(0x3f80), binned ? 0x0230 : 0x0172,
+		  &ret);
+	cci_write(imx576->regmap, CCI_REG16(0x3ffc), binned ? 0x0026 : 0x003c,
+		  &ret);
 
 	/* Digital crop */
 	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_X_OFFSET, 0, &ret);
