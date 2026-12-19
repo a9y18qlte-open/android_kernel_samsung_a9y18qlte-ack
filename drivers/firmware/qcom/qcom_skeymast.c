@@ -21,6 +21,7 @@
 #define QSEE_OWNER_APPS 48
 #define QSEE_APP_MGR 1
 #define QSEE_APP_START 1
+#define QSEE_APP_SHUTDOWN 2
 #define QSEE_LOAD_COMMON 7
 #define QSEE_APP_SEND_SGLIST 6
 #define QSEE_SGLIST_FEATURE 15
@@ -32,10 +33,14 @@ static struct qcom_tzmem_pool *fingerprint_firmware_pool;
 static struct qcom_tzmem_pool *fingerprint_io_pool;
 static u32 fingerprint_dualfp_id;
 static u32 fingerprint_authhat_id;
+static unsigned int fingerprint_dualfp_users;
+static unsigned int fingerprint_authhat_users;
 static bool fingerprint_common_loaded;
 
 struct fingerprint_session {
 	u32 app_id;
+	u32 *loaded_id;
+	unsigned int *users;
 	bool skeymast_authhat;
 };
 static bool common_loaded;
@@ -292,6 +297,7 @@ static int fingerprint_start(struct file *file, unsigned long arg)
 	struct fingerprint_session *session = file->private_data;
 	const char *name;
 	u32 app, *app_id;
+	unsigned int *users;
 	int ret;
 
 	if (session->app_id)
@@ -303,10 +309,12 @@ static int fingerprint_start(struct file *file, unsigned long arg)
 	case QCOM_FINGERPRINT_DUALFP:
 		name = "dualfp";
 		app_id = &fingerprint_dualfp_id;
+		users = &fingerprint_dualfp_users;
 		break;
 	case QCOM_FINGERPRINT_AUTHHAT:
 		name = "authhat";
 		app_id = &fingerprint_authhat_id;
+		users = &fingerprint_authhat_users;
 		break;
 	case QCOM_FINGERPRINT_SKEYMAST_AUTHHAT:
 		ret = skeymast_start();
@@ -333,7 +341,34 @@ static int fingerprint_start(struct file *file, unsigned long arg)
 	}
 
 	session->app_id = *app_id;
+	session->loaded_id = app_id;
+	session->users = users;
+	(*users)++;
 	return 0;
+}
+
+static void fingerprint_stop(struct fingerprint_session *session)
+{
+	struct qcom_scm_desc desc = {
+		.owner = QSEE_OWNER_OS,
+		.svc = QSEE_APP_MGR,
+		.cmd = QSEE_APP_SHUTDOWN,
+		.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
+		.allow_positive_status = true,
+	};
+	int ret;
+
+	if (!session->users || --(*session->users))
+		return;
+
+	desc.args[0] = *session->loaded_id;
+	ret = qcom_scm_skeymast_call(&desc, NULL);
+	if (ret == -EINPROGRESS)
+		stopped_on_listener = true;
+	if (ret)
+		pr_warn("qcom_fingerprint: failed to shut down QSEE app %u: %d\n",
+			*session->loaded_id, ret);
+	*session->loaded_id = 0;
 }
 
 /*
@@ -492,7 +527,14 @@ static int fingerprint_open(struct inode *inode, struct file *file)
 
 static int fingerprint_release(struct inode *inode, struct file *file)
 {
-	kfree(file->private_data);
+	struct fingerprint_session *session = file->private_data;
+
+	mutex_lock(&skeymast_lock);
+	if (!stopped_on_listener)
+		fingerprint_stop(session);
+	mutex_unlock(&skeymast_lock);
+
+	kfree(session);
 	return 0;
 }
 
