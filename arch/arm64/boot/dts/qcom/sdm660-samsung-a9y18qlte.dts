@@ -475,6 +475,38 @@
 			bias-pull-down;
 		};
 	};
+
+	cam_rear_default: cam-rear-default-state {
+		mclk-pins {
+			pins = "gpio32";
+			function = "cam_mclk";
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio46";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	cam_front_default: cam-front-default-state {
+		mclk-pins {
+			pins = "gpio34";
+			function = "cam_mclk";
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio47";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
 };
 
 &adreno_gpu {
@@ -596,6 +628,12 @@
 			regulator-allow-set-load;
 		};
 
+		vreg_l3b_2p8: l3 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-enable-ramp-delay = <250>;
+		};
+
 		vreg_l4b_2p95: l4 {
 			regulator-min-microvolt = <2950000>;
 			regulator-max-microvolt = <2960000>;
@@ -676,6 +714,12 @@
 		vreg_l13a_1p8: l13 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l14a_1p8: l14 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-enable-ramp-delay = <250>;
 		};
 
 		vreg_l18a_2p85: l18 {
@@ -1217,6 +1261,127 @@
 	entry-latency-us = <297>;
 	exit-latency-us = <324>;
 	min-residency-us = <621>;
+};
+
+/ {
+	cam_rear_vana: regulator-cam-rear-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_rear_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&gpio_expander 16 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam_rear_vdig: regulator-cam-rear-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_rear_vdig";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		gpio = <&gpio_expander 18 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam_front_vana: regulator-cam-front-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&gpio_expander 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&camss {
+	vdda-supply = <&vreg_l1a_1p225>;
+	vdd_sec-supply = <&vreg_l1b_0p925>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			camss_csiphy0_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_rear_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			camss_csiphy1_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_front_ep>;
+			};
+		};
+	};
+};
+
+&cci {
+	status = "okay";
+};
+
+&cci_i2c0 {
+	camera@1a {
+		compatible = "sony,imx576";
+		reg = <0x1a>;
+
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		assigned-clocks = <&mmcc MCLK0_CLK_SRC>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
+
+		vana-supply = <&cam_rear_vana>;
+		vdig-supply = <&cam_rear_vdig>;
+		vif-supply = <&vreg_l14a_1p8>;
+
+		pinctrl-0 = <&cam_rear_default>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_rear_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1017000000>;
+				remote-endpoint = <&camss_csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	camera@1a {
+		compatible = "sony,imx576";
+		reg = <0x1a>;
+
+		clocks = <&mmcc CAMSS_MCLK2_CLK>;
+		assigned-clocks = <&mmcc MCLK2_CLK_SRC>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 47 GPIO_ACTIVE_LOW>;
+
+		vana-supply = <&cam_front_vana>;
+		vdig-supply = <&cam_front_vana>;
+		vif-supply = <&vreg_l14a_1p8>;
+
+		pinctrl-0 = <&cam_front_default>;
+		pinctrl-names = "default";
+
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			cam_front_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1017000000>;
+				remote-endpoint = <&camss_csiphy1_ep>;
+			};
+		};
+	};
 };
 
 &cpu0 {
