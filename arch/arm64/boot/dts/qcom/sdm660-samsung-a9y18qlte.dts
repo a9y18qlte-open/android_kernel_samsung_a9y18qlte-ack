@@ -19,6 +19,11 @@
 	qcom,msm-id = <317 0x0>;
 	qcom,board-id = <8 6>;
 
+	aliases {
+		i2c0 = &cci_i2c0;
+		i2c1 = &cci_i2c1;
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
