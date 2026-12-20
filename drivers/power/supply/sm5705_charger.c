@@ -9,19 +9,25 @@
  * SDP 500/500 mA, CDP 1500/1500 mA, dedicated charger 1800/2100 mA. Outside
  * 10-45 C (gauge temperature) charging is capped at 500 mA. AICL, float
  * voltage, top-off and the safety timers stay as the bootloader set them.
+ * The flash LED (FLED1) is driven over I2C: movie mode for the torch, flash
+ * mode with the one-shot timer for the flash. Like the stock operation mode
+ * table, the boost runs while the flash is on, or the torch without VBUS.
  * Register layout from the Samsung a9y18qlte 4.19 kernel
- * (drivers/battery_v2/sm5705_charger.c, drivers/muic/universal/muic_regmap_sm5705.c).
+ * (drivers/battery_v2/sm5705_charger.c, drivers/muic/universal/muic_regmap_sm5705.c,
+ * drivers/leds/leds-sm5705.c).
  */
 
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/led-class-flash.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 
 #define SM5705_REG_INT1		0x00
 #define SM5705_REG_INTMSK1	0x04
@@ -33,7 +39,27 @@
 #define SM5705_REG_VBUSCNTL	0x0d
 #define SM5705_REG_CHGCNTL2	0x10
 #define SM5705_REG_CHGCNTL4	0x12
+#define SM5705_REG_FLED1CNTL1	0x17
+#define SM5705_REG_FLED1CNTL2	0x18
+#define SM5705_REG_FLED1CNTL3	0x19
+#define SM5705_REG_FLED1CNTL4	0x1a
 #define SM5705_REG_DEVICEID	0x37
+
+#define CNTL_OP_MODE		GENMASK(2, 0)
+#define CNTL_OP_FLASH_BOOST	0x6
+
+#define FLEDCNTL1_MODE		GENMASK(1, 0)
+#define FLED_MODE_OFF		0x0
+#define FLED_MODE_MOVIE		0x1
+#define FLED_MODE_FLASH		0x2
+#define FLEDCNTL2_ONESHOT_OFF	BIT(4)
+
+#define SM5705_TORCH_STEP_UA	10000
+#define SM5705_TORCH_MAX_UA	320000
+#define SM5705_FLASH_MIN_UA	300000
+#define SM5705_FLASH_MAX_UA	1500000
+#define SM5705_TIMEOUT_STEP_US	100000
+#define SM5705_TIMEOUT_MAX_US	1600000
 
 #define STATUS1_VBUSPOK		BIT(0)
 #define STATUS1_VBUSUVLO	BIT(1)
@@ -97,11 +123,26 @@ struct sm5705_chg {
 	u32 max_input_ma;
 	u32 max_charge_ma;
 	u32 charge_ma;
+	struct led_classdev_flash fled;
+	struct delayed_work fled_off;
+	u8 op_mode;
+	u8 fled_mode;
+	u32 flash_ua;
+	u32 flash_timeout_us;
 };
 
 static int sm5705_chg_read(struct sm5705_chg *chg, u8 reg)
 {
 	return i2c_smbus_read_byte_data(chg->client, reg);
+}
+
+static int sm5705_chg_update(struct sm5705_chg *chg, u8 reg, u8 mask, u8 val)
+{
+	int v = sm5705_chg_read(chg, reg);
+
+	if (v < 0)
+		return v;
+	return i2c_smbus_write_byte_data(chg->client, reg, (v & ~mask) | (val & mask));
 }
 
 static int sm5705_chg_set_input_ma(struct sm5705_chg *chg, u32 ma)
@@ -236,6 +277,220 @@ static bool sm5705_chg_check_temp(struct sm5705_chg *chg)
 	return true;
 }
 
+static int sm5705_fled_update_op_mode(struct sm5705_chg *chg)
+{
+	u8 mode = chg->op_mode;
+
+	if (chg->fled_mode == FLED_MODE_FLASH ||
+	    (chg->fled_mode == FLED_MODE_MOVIE && !chg->online))
+		mode = CNTL_OP_FLASH_BOOST;
+	return sm5705_chg_update(chg, SM5705_REG_CNTL, CNTL_OP_MODE, mode);
+}
+
+static int sm5705_fled_set_mode(struct sm5705_chg *chg, u8 mode)
+{
+	int ret;
+
+	if (mode == FLED_MODE_OFF) {
+		ret = sm5705_chg_update(chg, SM5705_REG_FLED1CNTL1, FLEDCNTL1_MODE, mode);
+		chg->fled_mode = mode;
+		return sm5705_fled_update_op_mode(chg) ?: ret;
+	}
+
+	chg->fled_mode = mode;
+	ret = sm5705_fled_update_op_mode(chg);
+	if (ret)
+		return ret;
+	return sm5705_chg_update(chg, SM5705_REG_FLED1CNTL1, FLEDCNTL1_MODE, mode);
+}
+
+static int sm5705_fled_torch_set(struct led_classdev *cdev, enum led_brightness brightness)
+{
+	struct led_classdev_flash *fled = lcdev_to_flcdev(cdev);
+	struct sm5705_chg *chg = container_of(fled, struct sm5705_chg, fled);
+	int ret;
+
+	mutex_lock(&chg->lock);
+	if (chg->fled_mode == FLED_MODE_FLASH) {
+		ret = 0;
+	} else if (brightness) {
+		ret = i2c_smbus_write_byte_data(chg->client, SM5705_REG_FLED1CNTL4,
+						brightness - 1);
+		if (!ret)
+			ret = sm5705_fled_set_mode(chg, FLED_MODE_MOVIE);
+	} else {
+		ret = sm5705_fled_set_mode(chg, FLED_MODE_OFF);
+	}
+	mutex_unlock(&chg->lock);
+	return ret;
+}
+
+static int sm5705_fled_brightness_set(struct led_classdev_flash *fled, u32 brightness)
+{
+	struct sm5705_chg *chg = container_of(fled, struct sm5705_chg, fled);
+
+	mutex_lock(&chg->lock);
+	chg->flash_ua = brightness;
+	mutex_unlock(&chg->lock);
+	return 0;
+}
+
+static u8 sm5705_fled_flash_reg(u32 ua)
+{
+	u32 ma = ua / 1000;
+
+	if (ma < 700)
+		return (ma - 300) / 25;
+	return min((ma - 700) / 50 + 0xf, 0x1fU);
+}
+
+static int sm5705_fled_strobe_off(struct sm5705_chg *chg)
+{
+	struct led_classdev *cdev = &chg->fled.led_cdev;
+
+	if (chg->fled_mode != FLED_MODE_FLASH)
+		return 0;
+	if (cdev->brightness)
+		return sm5705_fled_set_mode(chg, FLED_MODE_MOVIE);
+	return sm5705_fled_set_mode(chg, FLED_MODE_OFF);
+}
+
+static int sm5705_fled_strobe_set(struct led_classdev_flash *fled, bool state)
+{
+	struct sm5705_chg *chg = container_of(fled, struct sm5705_chg, fled);
+	int ret;
+
+	cancel_delayed_work_sync(&chg->fled_off);
+	mutex_lock(&chg->lock);
+	if (!state) {
+		ret = sm5705_fled_strobe_off(chg);
+		goto unlock;
+	}
+
+	ret = sm5705_fled_set_mode(chg, FLED_MODE_OFF);
+	if (ret)
+		goto unlock;
+	ret = i2c_smbus_write_byte_data(chg->client, SM5705_REG_FLED1CNTL3,
+					sm5705_fled_flash_reg(chg->flash_ua));
+	if (ret)
+		goto unlock;
+	ret = i2c_smbus_write_byte_data(chg->client, SM5705_REG_FLED1CNTL2,
+					chg->flash_timeout_us / SM5705_TIMEOUT_STEP_US - 1);
+	if (ret)
+		goto unlock;
+	ret = sm5705_fled_set_mode(chg, FLED_MODE_FLASH);
+	if (ret) {
+		sm5705_fled_set_mode(chg, FLED_MODE_OFF);
+		goto unlock;
+	}
+	queue_delayed_work(system_wq, &chg->fled_off,
+			   usecs_to_jiffies(chg->flash_timeout_us) + msecs_to_jiffies(20));
+unlock:
+	mutex_unlock(&chg->lock);
+	return ret;
+}
+
+static int sm5705_fled_strobe_get(struct led_classdev_flash *fled, bool *state)
+{
+	struct sm5705_chg *chg = container_of(fled, struct sm5705_chg, fled);
+
+	mutex_lock(&chg->lock);
+	*state = chg->fled_mode == FLED_MODE_FLASH;
+	mutex_unlock(&chg->lock);
+	return 0;
+}
+
+static int sm5705_fled_timeout_set(struct led_classdev_flash *fled, u32 timeout)
+{
+	struct sm5705_chg *chg = container_of(fled, struct sm5705_chg, fled);
+
+	mutex_lock(&chg->lock);
+	chg->flash_timeout_us = timeout;
+	mutex_unlock(&chg->lock);
+	return 0;
+}
+
+static const struct led_flash_ops sm5705_fled_ops = {
+	.flash_brightness_set = sm5705_fled_brightness_set,
+	.strobe_set = sm5705_fled_strobe_set,
+	.strobe_get = sm5705_fled_strobe_get,
+	.timeout_set = sm5705_fled_timeout_set,
+};
+
+static void sm5705_fled_off_work(struct work_struct *work)
+{
+	struct sm5705_chg *chg = container_of(work, struct sm5705_chg, fled_off.work);
+
+	mutex_lock(&chg->lock);
+	sm5705_fled_strobe_off(chg);
+	mutex_unlock(&chg->lock);
+}
+
+static void sm5705_fled_disable(void *data)
+{
+	struct sm5705_chg *chg = data;
+
+	cancel_delayed_work_sync(&chg->fled_off);
+	mutex_lock(&chg->lock);
+	sm5705_fled_set_mode(chg, FLED_MODE_OFF);
+	mutex_unlock(&chg->lock);
+}
+
+static int sm5705_fled_register(struct sm5705_chg *chg)
+{
+	struct device *dev = &chg->client->dev;
+	struct led_classdev_flash *fled = &chg->fled;
+	struct led_classdev *cdev = &fled->led_cdev;
+	struct led_init_data init_data = { };
+	struct fwnode_handle *node;
+	u32 torch_ua = SM5705_TORCH_MAX_UA;
+	u32 flash_ua = SM5705_FLASH_MAX_UA;
+	u32 timeout_us = SM5705_TIMEOUT_MAX_US;
+	int ret;
+
+	node = device_get_named_child_node(dev, "led");
+	if (!node)
+		return 0;
+
+	fwnode_property_read_u32(node, "led-max-microamp", &torch_ua);
+	fwnode_property_read_u32(node, "flash-max-microamp", &flash_ua);
+	fwnode_property_read_u32(node, "flash-max-timeout-us", &timeout_us);
+	torch_ua = clamp_t(u32, torch_ua, SM5705_TORCH_STEP_UA, SM5705_TORCH_MAX_UA);
+	flash_ua = clamp_t(u32, flash_ua, SM5705_FLASH_MIN_UA, SM5705_FLASH_MAX_UA);
+	timeout_us = clamp_t(u32, timeout_us, SM5705_TIMEOUT_STEP_US, SM5705_TIMEOUT_MAX_US);
+
+	INIT_DELAYED_WORK(&chg->fled_off, sm5705_fled_off_work);
+	chg->flash_ua = flash_ua;
+	chg->flash_timeout_us = timeout_us;
+
+	ret = sm5705_chg_update(chg, SM5705_REG_FLED1CNTL1, FLEDCNTL1_MODE, FLED_MODE_OFF);
+	if (ret)
+		goto put;
+	ret = devm_add_action_or_reset(dev, sm5705_fled_disable, chg);
+	if (ret)
+		goto put;
+
+	cdev->max_brightness = torch_ua / SM5705_TORCH_STEP_UA;
+	cdev->brightness_set_blocking = sm5705_fled_torch_set;
+	cdev->flags |= LED_DEV_CAP_FLASH;
+	fled->ops = &sm5705_fled_ops;
+	fled->brightness = (struct led_flash_setting) {
+		.min = SM5705_FLASH_MIN_UA, .max = flash_ua, .step = 25000, .val = flash_ua,
+	};
+	fled->timeout = (struct led_flash_setting) {
+		.min = SM5705_TIMEOUT_STEP_US, .max = timeout_us,
+		.step = SM5705_TIMEOUT_STEP_US, .val = timeout_us,
+	};
+
+	init_data.fwnode = node;
+	ret = devm_led_classdev_flash_register_ext(dev, fled, &init_data);
+	if (ret)
+		dev_err_probe(dev, ret, "failed to register the flash LED\n");
+put:
+	fwnode_handle_put(node);
+	return ret;
+}
+
 static void sm5705_chg_work(struct work_struct *work)
 {
 	struct sm5705_chg *chg = container_of(work, struct sm5705_chg, work.work);
@@ -256,6 +511,8 @@ static void sm5705_chg_work(struct work_struct *work)
 		changed = online != chg->online || type != chg->type;
 		chg->online = online;
 		chg->type = type;
+		if (changed && chg->fled_mode != FLED_MODE_OFF)
+			sm5705_fled_update_op_mode(chg);
 		if (changed && online)
 			sm5705_chg_apply_cable(chg);
 		if (online && sm5705_chg_check_temp(chg))
@@ -470,7 +727,10 @@ static int sm5705_chg_probe(struct i2c_client *client)
 	if (id < 0)
 		return dev_err_probe(dev, id, "failed to read device id\n");
 	cntl = sm5705_chg_read(chg, SM5705_REG_CNTL);
-	dev_info(dev, "SM5705 charger, device id %#x, op mode %#x\n", id, cntl & 0x7);
+	if (cntl < 0)
+		return dev_err_probe(dev, cntl, "failed to read the operation mode\n");
+	chg->op_mode = cntl & CNTL_OP_MODE;
+	dev_info(dev, "SM5705 charger, device id %#x, op mode %#x\n", id, chg->op_mode);
 
 	cfg.drv_data = chg;
 	cfg.fwnode = dev_fwnode(dev);
@@ -501,6 +761,10 @@ static int sm5705_chg_probe(struct i2c_client *client)
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to unmask VBUS IRQs\n");
 	}
+
+	ret = sm5705_fled_register(chg);
+	if (ret)
+		return ret;
 
 	queue_delayed_work(system_freezable_wq, &chg->work, 0);
 
