@@ -273,11 +273,12 @@ config BATTERY_WM97XX
 	  Say Y to enable support for battery measured by WM97xx aux port.
 
 config CHARGER_SM5705
-	tristate "Silicon Mitus SM5705 charger (read-only)"
+	tristate "Silicon Mitus SM5705 charger and flash LED"
 	depends on I2C
+	depends on LEDS_CLASS_FLASH
 	help
-	  Read-only driver for the SM5705 charger used in the Samsung Galaxy
-	  A9 (2018): input state, charging state, health and limits.
+	  Driver for the SM5705 charger used in the Samsung Galaxy A9 (2018):
+	  input state, charging state, health and limits, and its flash LED.
 
 config BATTERY_SM5705
 	tristate "Silicon Mitus SM5705 fuel gauge (read-only)"
