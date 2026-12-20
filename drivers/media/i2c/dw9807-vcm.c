@@ -7,6 +7,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -37,10 +38,22 @@
 #define DW9807_MODE_ADDR	0x06
 #define DW9807_RESONANCE_ADDR	0x07
 
-#define DW9807_PW_MIN_DELAY_US	100
-#define DW9807_PW_DELAY_RANGE_US	10
+#define DW9807_CTL_PD		0x01
+#define DW9807_CTL_RING		0x02
+#define DW9807_MODE_AAC_SHIFT	5
+#define DW9807_MODE_PRESC_MASK	0x07
+#define DW9807_AAC_TIMING_MASK	0x3f
 
-#define MAX_RETRY		10
+#define DW9807_AAC_MODE_DEFAULT		2
+#define DW9807_CLOCK_PRESC_DEFAULT	1
+#define DW9807_AAC_TIMING_DEFAULT	0x20
+
+#define DW9807_PW_MIN_DELAY_US		100
+#define DW9807_PW_DELAY_RANGE_US	10
+#define DW9807_RING_WAKE_DELAY_US	5000
+#define DW9807_RING_SETTLE_DELAY_US	15000
+
+#define MAX_RETRY		25
 
 static const char * const dw9807_supply_names[] = {
 	"vdd",
@@ -52,6 +65,9 @@ struct dw9807_device {
 	struct v4l2_subdev sd;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(dw9807_supply_names)];
 	u16 current_val;
+	bool ring_control;
+	u8 mode_reg;
+	u8 resonance_reg;
 };
 
 static inline struct dw9807_device *sd_to_dw9807_vcm(
@@ -188,12 +204,31 @@ static int dw9807_init_controls(struct dw9807_device *dev_vcm)
 static int dw9807_probe(struct i2c_client *client)
 {
 	struct dw9807_device *dw9807_dev;
+	u32 aac_mode = DW9807_AAC_MODE_DEFAULT;
+	u32 clock_presc = DW9807_CLOCK_PRESC_DEFAULT;
+	u32 aac_timing = DW9807_AAC_TIMING_DEFAULT;
 	int rval;
 
 	dw9807_dev = devm_kzalloc(&client->dev, sizeof(*dw9807_dev),
 				  GFP_KERNEL);
 	if (dw9807_dev == NULL)
 		return -ENOMEM;
+
+	if (device_property_read_u32(&client->dev, "dongwoon,aac-mode",
+				     &aac_mode) == 0)
+		dw9807_dev->ring_control = true;
+	if (device_property_read_u32(&client->dev, "dongwoon,clock-presc",
+				     &clock_presc) == 0)
+		dw9807_dev->ring_control = true;
+	if (device_property_read_u32(&client->dev, "dongwoon,aac-timing",
+				     &aac_timing) == 0)
+		dw9807_dev->ring_control = true;
+	if (dw9807_dev->ring_control) {
+		dw9807_dev->mode_reg =
+			((aac_mode & 0x07) << DW9807_MODE_AAC_SHIFT) |
+			(clock_presc & DW9807_MODE_PRESC_MASK);
+		dw9807_dev->resonance_reg = aac_timing & DW9807_AAC_TIMING_MASK;
+	}
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(dw9807_supply_names); i++)
 		dw9807_dev->supplies[i].supply = dw9807_supply_names[i];
@@ -269,15 +304,28 @@ static int __maybe_unused dw9807_vcm_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct dw9807_device *dw9807_dev = sd_to_dw9807_vcm(sd);
-	const char tx_data[2] = { DW9807_CTL_ADDR, 0x01 };
+	const char tx_data[2] = { DW9807_CTL_ADDR, DW9807_CTL_PD };
 	int ret, val;
 
-	for (val = dw9807_dev->current_val & ~(DW9807_CTRL_STEPS - 1);
-	     val >= 0; val -= DW9807_CTRL_STEPS) {
-		ret = dw9807_set_dac(client, val);
-		if (ret)
-			dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
-		usleep_range(DW9807_CTRL_DELAY_US, DW9807_CTRL_DELAY_US + 10);
+	if (dw9807_dev->ring_control) {
+		if (dw9807_dev->current_val) {
+			ret = dw9807_set_dac(client, 0);
+			if (ret)
+				dev_err_once(dev, "%s I2C failure: %d",
+					     __func__, ret);
+			usleep_range(DW9807_RING_SETTLE_DELAY_US,
+				     DW9807_RING_SETTLE_DELAY_US + 1000);
+		}
+	} else {
+		for (val = dw9807_dev->current_val & ~(DW9807_CTRL_STEPS - 1);
+		     val >= 0; val -= DW9807_CTRL_STEPS) {
+			ret = dw9807_set_dac(client, val);
+			if (ret)
+				dev_err_once(dev, "%s I2C failure: %d",
+					     __func__, ret);
+			usleep_range(DW9807_CTRL_DELAY_US,
+				     DW9807_CTRL_DELAY_US + 10);
+		}
 	}
 
 	/* Power down */
@@ -323,17 +371,60 @@ static int  __maybe_unused dw9807_vcm_resume(struct device *dev)
 		return ret;
 	}
 
-	for (val = dw9807_dev->current_val % DW9807_CTRL_STEPS;
-	     val < dw9807_dev->current_val + DW9807_CTRL_STEPS - 1;
-	     val += DW9807_CTRL_STEPS) {
-		ret = dw9807_set_dac(client, val);
-		if (ret)
-			dev_err_ratelimited(dev, "%s I2C failure: %d",
-						__func__, ret);
-		usleep_range(DW9807_CTRL_DELAY_US, DW9807_CTRL_DELAY_US + 10);
+	if (dw9807_dev->ring_control) {
+		const char mode_data[2] = {
+			DW9807_MODE_ADDR, dw9807_dev->mode_reg
+		};
+		const char res_data[2] = {
+			DW9807_RESONANCE_ADDR, dw9807_dev->resonance_reg
+		};
+		const char ring_data[2] = { DW9807_CTL_ADDR, DW9807_CTL_RING };
+
+		usleep_range(DW9807_RING_WAKE_DELAY_US,
+			     DW9807_RING_WAKE_DELAY_US + 500);
+		ret = i2c_master_send(client, mode_data, sizeof(mode_data));
+		if (ret < 0) {
+			dev_err(&client->dev, "I2C write MODE fail ret = %d\n",
+				ret);
+			goto err_disable;
+		}
+		ret = i2c_master_send(client, res_data, sizeof(res_data));
+		if (ret < 0) {
+			dev_err(&client->dev,
+				"I2C write RESONANCE fail ret = %d\n", ret);
+			goto err_disable;
+		}
+		ret = i2c_master_send(client, ring_data, sizeof(ring_data));
+		if (ret < 0) {
+			dev_err(&client->dev, "I2C write RING fail ret = %d\n",
+				ret);
+			goto err_disable;
+		}
+		if (dw9807_dev->current_val) {
+			ret = dw9807_set_dac(client, dw9807_dev->current_val);
+			if (ret)
+				dev_err_ratelimited(dev, "%s I2C failure: %d",
+						    __func__, ret);
+		}
+	} else {
+		for (val = dw9807_dev->current_val % DW9807_CTRL_STEPS;
+		     val < dw9807_dev->current_val + DW9807_CTRL_STEPS - 1;
+		     val += DW9807_CTRL_STEPS) {
+			ret = dw9807_set_dac(client, val);
+			if (ret)
+				dev_err_ratelimited(dev, "%s I2C failure: %d",
+						    __func__, ret);
+			usleep_range(DW9807_CTRL_DELAY_US,
+				     DW9807_CTRL_DELAY_US + 10);
+		}
 	}
 
 	return 0;
+
+err_disable:
+	regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies),
+			       dw9807_dev->supplies);
+	return ret;
 }
 
 static const struct of_device_id dw9807_of_table[] = {
