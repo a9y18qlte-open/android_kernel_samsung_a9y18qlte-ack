@@ -130,6 +130,22 @@ static u8 csiphy_get_bpp(const struct csiphy_format_info *formats,
 	return formats[0].bpp;
 }
 
+static void csiphy_update_csi2_cfg(struct csiphy_device *csiphy)
+{
+	struct media_pad *pad;
+	struct v4l2_subdev *sensor;
+	struct camss_async_subdev *csd;
+
+	pad = media_pad_remote_pad_first(&csiphy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		return;
+
+	sensor = media_entity_to_v4l2_subdev(pad->entity);
+	csd = sensor->host_priv;
+	if (csd)
+		csiphy->cfg.csi2 = &csd->interface.csi2;
+}
+
 /*
  * csiphy_set_clock_rates - Calculate and set clock rates on CSIPHY module
  * @csiphy: CSIPHY device
@@ -140,10 +156,14 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 	s64 link_freq;
 	int i, j;
 	int ret;
+	u8 bpp;
+	u8 num_lanes;
 
-	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
-				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
+	csiphy_update_csi2_cfg(csiphy);
+
+	bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+			     csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+	num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
 
 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes);
 	if (link_freq < 0)
@@ -267,11 +287,17 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
 {
 	struct csiphy_config *cfg = &csiphy->cfg;
 	s64 link_freq;
-	u8 lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
-	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
-				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
+	u8 lane_mask;
+	u8 bpp;
+	u8 num_lanes;
 	u8 val;
+
+	csiphy_update_csi2_cfg(csiphy);
+
+	lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
+	bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+			     csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+	num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
 
 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes);
 
@@ -723,6 +749,24 @@ static int csiphy_link_setup(struct media_entity *entity,
 			     const struct media_pad *local,
 			     const struct media_pad *remote, u32 flags)
 {
+	if ((local->flags & MEDIA_PAD_FL_SINK) &&
+	    (flags & MEDIA_LNK_FL_ENABLED)) {
+		struct v4l2_subdev *sd;
+		struct csiphy_device *csiphy;
+		struct camss_async_subdev *csd;
+
+		if (media_pad_remote_pad_first(local))
+			return -EBUSY;
+
+		sd = media_entity_to_v4l2_subdev(entity);
+		csiphy = v4l2_get_subdevdata(sd);
+
+		sd = media_entity_to_v4l2_subdev(remote->entity);
+		csd = sd->host_priv;
+		if (csd)
+			csiphy->cfg.csi2 = &csd->interface.csi2;
+	}
+
 	if ((local->flags & MEDIA_PAD_FL_SOURCE) &&
 	    (flags & MEDIA_LNK_FL_ENABLED)) {
 		struct v4l2_subdev *sd;

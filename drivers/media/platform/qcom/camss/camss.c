@@ -5207,7 +5207,7 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 	struct csiphy_device *csiphy = &camss->csiphy[id];
 
 	csiphy->cfg.csi2 = &csd->interface.csi2;
-	subdev->host_priv = csiphy;
+	subdev->host_priv = csd;
 
 	return 0;
 }
@@ -5216,17 +5216,42 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 {
 	struct camss *camss = container_of(async, struct camss, notifier);
 	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
+	unsigned int *csiphy_count;
+	bool *csiphy_linked;
 	struct v4l2_subdev *sd;
+	int ret = 0;
+
+	csiphy_count = kcalloc(camss->res->csiphy_num, sizeof(*csiphy_count),
+			       GFP_KERNEL);
+	csiphy_linked = kcalloc(camss->res->csiphy_num, sizeof(*csiphy_linked),
+				GFP_KERNEL);
+	if (!csiphy_count || !csiphy_linked) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
 
 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
-		struct csiphy_device *csiphy = sd->host_priv;
-		struct media_entity *input, *sensor;
-		unsigned int i;
-		int ret;
+		struct camss_async_subdev *csd = sd->host_priv;
 
-		if (!csiphy)
+		if (!csd)
 			continue;
 
+		csiphy_count[csd->interface.csiphy_id]++;
+	}
+
+	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+		struct camss_async_subdev *csd = sd->host_priv;
+		struct csiphy_device *csiphy;
+		struct media_entity *input, *sensor;
+		unsigned int i;
+		u8 id;
+		u32 flags;
+
+		if (!csd)
+			continue;
+
+		id = csd->interface.csiphy_id;
+		csiphy = &camss->csiphy[id];
 		input = &csiphy->subdev.entity;
 		sensor = &sd->entity;
 
@@ -5237,19 +5262,35 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 		if (i == sensor->num_pads) {
 			dev_err(camss->dev,
 				"No source pad in external entity\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto out_free;
+		}
+
+		if (csiphy_count[id] == 1) {
+			flags = MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED;
+			csiphy->cfg.csi2 = &csd->interface.csi2;
+		} else if (!csiphy_linked[id]) {
+			flags = MEDIA_LNK_FL_ENABLED;
+			csiphy->cfg.csi2 = &csd->interface.csi2;
+			csiphy_linked[id] = true;
+		} else {
+			flags = 0;
 		}
 
 		ret = media_create_pad_link(sensor, i, input,
-					    MSM_CSIPHY_PAD_SINK,
-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
+					    MSM_CSIPHY_PAD_SINK, flags);
 		if (ret < 0) {
 			camss_link_err(camss, sensor->name, input->name, ret);
-			return ret;
+			goto out_free;
 		}
 	}
 
-	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+	ret = v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
+
+out_free:
+	kfree(csiphy_linked);
+	kfree(csiphy_count);
+	return ret;
 }
 
 static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
