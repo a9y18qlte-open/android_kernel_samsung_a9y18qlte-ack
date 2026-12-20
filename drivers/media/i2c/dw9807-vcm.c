@@ -7,6 +7,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 
@@ -36,11 +37,20 @@
 #define DW9807_MODE_ADDR	0x06
 #define DW9807_RESONANCE_ADDR	0x07
 
+#define DW9807_PW_MIN_DELAY_US	100
+#define DW9807_PW_DELAY_RANGE_US	10
+
 #define MAX_RETRY		10
+
+static const char * const dw9807_supply_names[] = {
+	"vdd",
+	"vio",
+};
 
 struct dw9807_device {
 	struct v4l2_ctrl_handler ctrls_vcm;
 	struct v4l2_subdev sd;
+	struct regulator_bulk_data supplies[ARRAY_SIZE(dw9807_supply_names)];
 	u16 current_val;
 };
 
@@ -185,6 +195,23 @@ static int dw9807_probe(struct i2c_client *client)
 	if (dw9807_dev == NULL)
 		return -ENOMEM;
 
+	for (unsigned int i = 0; i < ARRAY_SIZE(dw9807_supply_names); i++)
+		dw9807_dev->supplies[i].supply = dw9807_supply_names[i];
+	rval = devm_regulator_bulk_get(&client->dev,
+				       ARRAY_SIZE(dw9807_dev->supplies),
+				       dw9807_dev->supplies);
+	if (rval)
+		return dev_err_probe(&client->dev, rval,
+				     "failed to get regulators\n");
+
+	rval = regulator_bulk_enable(ARRAY_SIZE(dw9807_dev->supplies),
+				     dw9807_dev->supplies);
+	if (rval)
+		return dev_err_probe(&client->dev, rval,
+				     "failed to enable regulators\n");
+	usleep_range(DW9807_PW_MIN_DELAY_US,
+		     DW9807_PW_MIN_DELAY_US + DW9807_PW_DELAY_RANGE_US);
+
 	v4l2_i2c_subdev_init(&dw9807_dev->sd, client, &dw9807_ops);
 	dw9807_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	dw9807_dev->sd.internal_ops = &dw9807_int_ops;
@@ -212,6 +239,8 @@ static int dw9807_probe(struct i2c_client *client)
 err_cleanup:
 	v4l2_ctrl_handler_free(&dw9807_dev->ctrls_vcm);
 	media_entity_cleanup(&dw9807_dev->sd.entity);
+	regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies),
+			       dw9807_dev->supplies);
 
 	return rval;
 }
@@ -222,6 +251,10 @@ static void dw9807_remove(struct i2c_client *client)
 	struct dw9807_device *dw9807_dev = sd_to_dw9807_vcm(sd);
 
 	pm_runtime_disable(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev))
+		regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies),
+			       dw9807_dev->supplies);
+	pm_runtime_set_suspended(&client->dev);
 
 	dw9807_subdev_cleanup(dw9807_dev);
 }
@@ -249,10 +282,11 @@ static int __maybe_unused dw9807_vcm_suspend(struct device *dev)
 
 	/* Power down */
 	ret = i2c_master_send(client, tx_data, sizeof(tx_data));
-	if (ret < 0) {
+	if (ret < 0)
 		dev_err(&client->dev, "I2C write CTL fail ret = %d\n", ret);
-		return ret;
-	}
+
+	regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies),
+			       dw9807_dev->supplies);
 
 	return 0;
 }
@@ -271,10 +305,21 @@ static int  __maybe_unused dw9807_vcm_resume(struct device *dev)
 	const char tx_data[2] = { DW9807_CTL_ADDR, 0x00 };
 	int ret, val;
 
+	ret = regulator_bulk_enable(ARRAY_SIZE(dw9807_dev->supplies),
+				    dw9807_dev->supplies);
+	if (ret) {
+		dev_err(dev, "failed to enable regulators: %d\n", ret);
+		return ret;
+	}
+	usleep_range(DW9807_PW_MIN_DELAY_US,
+		     DW9807_PW_MIN_DELAY_US + DW9807_PW_DELAY_RANGE_US);
+
 	/* Power on */
 	ret = i2c_master_send(client, tx_data, sizeof(tx_data));
 	if (ret < 0) {
 		dev_err(&client->dev, "I2C write CTL fail ret = %d\n", ret);
+		regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies),
+			       dw9807_dev->supplies);
 		return ret;
 	}
 
@@ -300,7 +345,7 @@ static const struct of_device_id dw9807_of_table[] = {
 MODULE_DEVICE_TABLE(of, dw9807_of_table);
 
 static const struct dev_pm_ops dw9807_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(dw9807_vcm_suspend, dw9807_vcm_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(dw9807_vcm_suspend, dw9807_vcm_resume, NULL)
 };
 
