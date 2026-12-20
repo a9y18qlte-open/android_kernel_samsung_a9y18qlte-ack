@@ -27,6 +27,31 @@ properties:
   vio-supply:
     description: I2C interface supply
 
+  dongwoon,aac-mode:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [1, 2, 3, 5]
+    default: 2
+    description:
+      Ringing control AAC mode written to bits [7:5] of register 0x06
+      (1 = AAC2, 2 = AAC3, 3 = AAC4, 5 = AAC8).
+
+  dongwoon,clock-presc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2, 3, 4, 5]
+    default: 1
+    description:
+      Clock prescaler written to bits [2:0] of register 0x06 for ringing
+      control mode.
+
+  dongwoon,aac-timing:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0x00
+    maximum: 0x3f
+    default: 0x20
+    description:
+      Resonance period timing written to register 0x07 (bits [5:0]) for
+      ringing control mode.
+
 required:
   - compatible
   - reg
