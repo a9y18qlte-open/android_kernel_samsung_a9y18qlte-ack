@@ -232,6 +232,23 @@
 };
 
 &soc {
+	mpm: interrupt-controller@7781b8 {
+		compatible = "qcom,mpm";
+		reg = <0x007781b8 0x1000>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+		mboxes = <&apcs_glb 1>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#power-domain-cells = <0>;
+		interrupt-parent = <&intc>;
+		qcom,mpm-pin-count = <96>;
+		qcom,mpm-pin-map = <2 184>,   /* tsens uplow */
+				   <52 243>,  /* usb3 ss_phy_irq */
+				   <79 347>,  /* usb3 qusb2_phy */
+				   <80 348>,  /* usb2 qusb2_phy */
+				   <87 326>;  /* spmi periph_irq */
+	};
+
 	tcsr_boot_misc: syscon@1fd3000 {
 		compatible = "syscon";
 		reg = <0x01fd3000 0x1000>;
@@ -362,6 +379,9 @@
 };
 
 &spmi_bus {
+	/delete-property/ interrupts;
+	interrupts-extended = <&mpm 87 IRQ_TYPE_LEVEL_HIGH>;
+
 	pmic@2 {
 		pon@800 {
 			compatible = "qcom,pm8998-pon";
@@ -391,6 +411,7 @@
 };
 
 &tlmm {
+	wakeup-parent = <&mpm>;
 	gpio-reserved-ranges = <8 4>;
 
 	fingerprint_idle: fingerprint-idle-state {
@@ -1479,6 +1500,14 @@
 				exit-latency-us = <1609>;
 				min-residency-us = <9987>;
 			};
+
+			system_pc: system-sleep-0 {
+				compatible = "domain-idle-state";
+				arm,psci-suspend-param = <0x42000343>;
+				entry-latency-us = <10831>;
+				exit-latency-us = <4506>;
+				min-residency-us = <15337>;
+			};
 		};
 	};
 
@@ -1525,12 +1554,20 @@
 
 		perf_cluster_pd: power-domain-cluster1 {
 			#power-domain-cells = <0>;
+			power-domains = <&system_pd>;
 			domain-idle-states = <&perf_cluster_pc>;
 		};
 
 		pwr_cluster_pd: power-domain-cluster0 {
 			#power-domain-cells = <0>;
+			power-domains = <&system_pd>;
 			domain-idle-states = <&pwr_cluster_pc>;
+		};
+
+		system_pd: power-domain-system {
+			#power-domain-cells = <0>;
+			power-domains = <&mpm>;
+			domain-idle-states = <&system_pc>;
 		};
 	};
 };
