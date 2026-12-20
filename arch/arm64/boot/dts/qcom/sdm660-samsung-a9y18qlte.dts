@@ -552,6 +552,9 @@
 		reg = <0x0c>;
 		vdd-supply = <&vreg_l3b_2p8>;
 		vio-supply = <&vreg_l14a_1p8>;
+		dongwoon,aac-mode = <5>;
+		dongwoon,clock-presc = <1>;
+		dongwoon,aac-timing = <0x38>;
 	};
 };
 
