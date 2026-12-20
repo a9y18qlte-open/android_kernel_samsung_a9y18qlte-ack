@@ -534,6 +534,60 @@
 			bias-disable;
 		};
 	};
+
+	cam_mclk3_default: cam-mclk3-default-state {
+		pins = "gpio35";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_uw_default: cam-uw-default-state {
+		reset-pins {
+			pins = "gpio96";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		switch-pins {
+			pins = "gpio86";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-low;
+		};
+	};
+
+	cam_uw_vana_default: cam-uw-vana-default-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_depth_default: cam-depth-default-state {
+		mclk-pins {
+			pins = "gpio33";
+			function = "cam_mclk";
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio48";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	i2c_cam_tele_default: i2c-cam-tele-default-state {
+		pins = "gpio76", "gpio77";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 };
 
 &adreno_gpu {
@@ -1341,11 +1395,63 @@
 		gpio = <&gpio_expander 8 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
+
+	cam_uw_vana: regulator-cam-uw-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_uw_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&cam_uw_vana_default>;
+		pinctrl-names = "default";
+	};
+
+	cam_tele_vana: regulator-cam-tele-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_tele_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&gpio_expander 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam_depth_vana: regulator-cam-depth-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_depth_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&gpio_expander 4 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	i2c-cam-tele {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 77 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 76 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <1>;
+		pinctrl-0 = <&i2c_cam_tele_default>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cam_tele_vcm: lens@e {
+			compatible = "dongwoon,dw9807-vcm";
+			reg = <0x0e>;
+			vdd-supply = <&vreg_l3b_2p8>;
+			vio-supply = <&vreg_l14a_1p8>;
+			dongwoon,aac-mode = <3>;
+			dongwoon,clock-presc = <1>;
+			dongwoon,aac-timing = <0x36>;
+		};
+	};
 };
 
 &camss {
 	vdda-supply = <&vreg_l1a_1p225>;
 	vdd_sec-supply = <&vreg_l1b_0p925>;
+	pinctrl-0 = <&cam_mclk3_default>;
+	pinctrl-names = "default";
 	status = "okay";
 
 	ports {
@@ -1360,10 +1466,37 @@
 
 		port@1 {
 			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-			camss_csiphy1_ep: endpoint {
+			camss_csiphy1_ep0: endpoint@0 {
+				reg = <0>;
 				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&cam_front_ep>;
+			};
+
+			camss_csiphy1_ep1: endpoint@1 {
+				reg = <1>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_uw_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camss_csiphy2_ep0: endpoint@0 {
+				reg = <0>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_tele_ep>;
+			};
+
+			camss_csiphy2_ep1: endpoint@1 {
+				reg = <1>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&cam_depth_ep>;
 			};
 		};
 	};
@@ -1404,6 +1537,35 @@
 			};
 		};
 	};
+
+	camera@2d {
+		compatible = "samsung,s5k4hayx";
+		reg = <0x2d>;
+
+		clocks = <&mmcc CAMSS_MCLK3_CLK>;
+		assigned-clocks = <&mmcc MCLK3_CLK_SRC>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+		switch-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+
+		vana-supply = <&cam_uw_vana>;
+		vif-supply = <&vreg_l14a_1p8>;
+
+		pinctrl-0 = <&cam_uw_default>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_uw_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <334000000>;
+				remote-endpoint = <&camss_csiphy1_ep1>;
+			};
+		};
+	};
 };
 
 &cci_i2c1 {
@@ -1431,7 +1593,64 @@
 			cam_front_ep: endpoint {
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <1017000000>;
-				remote-endpoint = <&camss_csiphy1_ep>;
+				remote-endpoint = <&camss_csiphy1_ep0>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k3m3";
+		reg = <0x2d>;
+
+		clocks = <&mmcc CAMSS_MCLK3_CLK>;
+		assigned-clocks = <&mmcc MCLK3_CLK_SRC>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&gpio_expander 2 GPIO_ACTIVE_LOW>;
+		switch-gpios = <&gpio_expander 3 GPIO_ACTIVE_HIGH>;
+
+		vana-supply = <&cam_tele_vana>;
+		vif-supply = <&vreg_l14a_1p8>;
+		vaf-supply = <&vreg_l3b_2p8>;
+
+		lens-focus = <&cam_tele_vcm>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_tele_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <594000000>;
+				remote-endpoint = <&camss_csiphy2_ep0>;
+			};
+		};
+	};
+
+	camera@10 {
+		compatible = "samsung,s5k5e9yx";
+		reg = <0x10>;
+
+		clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		assigned-clocks = <&mmcc MCLK1_CLK_SRC>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 48 GPIO_ACTIVE_LOW>;
+
+		vana-supply = <&cam_depth_vana>;
+		vif-supply = <&vreg_l14a_1p8>;
+
+		pinctrl-0 = <&cam_depth_default>;
+		pinctrl-names = "default";
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_depth_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <438000000>;
+				remote-endpoint = <&camss_csiphy2_ep1>;
 			};
 		};
 	};
