@@ -243,6 +243,59 @@ static void parser_init(struct venus_inst *inst, u32 *codecs, u32 *domain)
 	*domain = inst->session_type;
 }
 
+static const struct hfi_capability *
+find_cap(const struct hfi_plat_caps *cap, u32 type)
+{
+	unsigned int i;
+
+	for (i = 0; i < cap->num_caps; i++)
+		if (cap->caps[i].capability_type == type)
+			return &cap->caps[i];
+
+	return NULL;
+}
+
+static void parser_fill_frame_caps(struct venus_core *core)
+{
+	static const u32 types[] = {
+		HFI_CAPABILITY_FRAME_WIDTH,
+		HFI_CAPABILITY_FRAME_HEIGHT,
+		HFI_CAPABILITY_MBS_PER_FRAME,
+		HFI_CAPABILITY_MBS_PER_SECOND,
+		HFI_CAPABILITY_FRAMERATE,
+		HFI_CAPABILITY_MBS_PER_SECOND_POWERSAVE,
+	};
+	const struct hfi_capability *width, *ref_width, *c;
+	struct hfi_plat_caps *cap, *ref;
+	unsigned int i, j;
+
+	for (i = 0; i < core->codecs_count; i++) {
+		cap = &core->caps[i];
+		if (find_cap(cap, HFI_CAPABILITY_FRAME_WIDTH))
+			continue;
+
+		ref = NULL;
+		ref_width = NULL;
+		for (j = 0; j < core->codecs_count; j++) {
+			if (core->caps[j].domain != cap->domain)
+				continue;
+			width = find_cap(&core->caps[j], HFI_CAPABILITY_FRAME_WIDTH);
+			if (width && (!ref_width || width->max > ref_width->max)) {
+				ref = &core->caps[j];
+				ref_width = width;
+			}
+		}
+		if (!ref)
+			continue;
+
+		for (j = 0; j < ARRAY_SIZE(types); j++) {
+			c = find_cap(ref, types[j]);
+			if (c && !find_cap(cap, types[j]) && cap->num_caps < MAX_CAP_ENTRIES)
+				cap->caps[cap->num_caps++] = *c;
+		}
+	}
+}
+
 static void parser_fini(struct venus_inst *inst, u32 codecs, u32 domain)
 {
 	struct hfi_plat_caps *caps, *cap;
@@ -383,6 +436,9 @@ u32 hfi_parser(struct venus_core *core, struct venus_inst *inst, void *buf,
 
 	if (!core->max_sessions_supported)
 		core->max_sessions_supported = MAX_SESSIONS;
+
+	if (!inst)
+		parser_fill_frame_caps(core);
 
 	parser_fini(inst, codecs, domain);
 
