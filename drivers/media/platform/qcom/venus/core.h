@@ -424,6 +424,8 @@ enum venus_inst_modes {
  * @xfer_func:	current xfer function
  * @codec_state:	current decoder API state (see DEC_STATE_)
  * @enc_state:		current encoder API state (see ENC_STATE_)
+ * @eos_buf:	buffer signalling the end of the encoder input on HFI 3xx
+ * @eos_addr:	device address of @eos_buf
  * @reconf_wait:	wait queue for resolution change event
  * @subscriptions:	used to hold current events subscriptions
  * @buf_count:		used to count number of buffers (reqbuf(0))
@@ -495,6 +497,8 @@ struct venus_inst {
 	u8 xfer_func;
 	enum venus_dec_state codec_state;
 	enum venus_enc_state enc_state;
+	void *eos_buf;
+	dma_addr_t eos_addr;
 	wait_queue_head_t reconf_wait;
 	unsigned int subscriptions;
 	int buf_count;
