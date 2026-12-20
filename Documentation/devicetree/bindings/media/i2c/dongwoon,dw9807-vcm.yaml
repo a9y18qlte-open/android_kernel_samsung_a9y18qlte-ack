@@ -21,6 +21,12 @@ properties:
   reg:
     maxItems: 1
 
+  vdd-supply:
+    description: VCM power supply
+
+  vio-supply:
+    description: I2C interface supply
+
 required:
   - compatible
   - reg
@@ -36,6 +42,7 @@ examples:
         lens@e {
             compatible = "dongwoon,dw9807-vcm";
             reg = <0x0e>;
+            vdd-supply = <&vreg_af>;
         };
     };
 ...
