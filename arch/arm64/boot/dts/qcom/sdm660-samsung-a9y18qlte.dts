@@ -7,6 +7,7 @@
 #include "pm660l.dtsi"
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/input/gpio-keys.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6voice.h>
@@ -1200,6 +1201,14 @@
 			pinctrl-names = "default";
 			pinctrl-0 = <&charger_int_default>;
 			wakeup-source;
+
+			led {
+				function = LED_FUNCTION_FLASH;
+				color = <LED_COLOR_ID_WHITE>;
+				led-max-microamp = <220000>;
+				flash-max-microamp = <1500000>;
+				flash-max-timeout-us = <1600000>;
+			};
 		};
 	};
 
