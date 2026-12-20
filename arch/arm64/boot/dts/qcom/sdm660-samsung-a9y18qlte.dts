@@ -522,6 +522,17 @@
 	firmware-name = "ap/image/a512_zap.mdt";
 };
 
+&blsp_i2c2 {
+	status = "okay";
+
+	cam_rear_vcm: lens@c {
+		compatible = "dongwoon,dw9807-vcm";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l3b_2p8>;
+		vio-supply = <&vreg_l14a_1p8>;
+	};
+};
+
 &blsp_i2c4 {
 	status = "okay";
 
@@ -637,6 +648,8 @@
 			regulator-min-microvolt = <2800000>;
 			regulator-max-microvolt = <2800000>;
 			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+			regulator-system-load = <100000>;
 		};
 
 		vreg_l4b_2p95: l4 {
@@ -1341,6 +1354,8 @@
 		vana-supply = <&cam_rear_vana>;
 		vdig-supply = <&cam_rear_vdig>;
 		vif-supply = <&vreg_l14a_1p8>;
+
+		lens-focus = <&cam_rear_vcm>;
 
 		pinctrl-0 = <&cam_rear_default>;
 		pinctrl-names = "default";
