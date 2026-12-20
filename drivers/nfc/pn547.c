@@ -384,10 +384,33 @@ static const struct i2c_device_id pn547_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, pn547_id);
 
+static int pn547_suspend(struct device *d)
+{
+	struct pn547_dev *dev = dev_get_drvdata(d);
+
+	if (dev->rf_clk)
+		clk_disable_unprepare(dev->rf_clk);
+
+	return 0;
+}
+
+static int pn547_resume(struct device *d)
+{
+	struct pn547_dev *dev = dev_get_drvdata(d);
+
+	if (dev->rf_clk)
+		return clk_prepare_enable(dev->rf_clk);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pn547_pm_ops, pn547_suspend, pn547_resume);
+
 static struct i2c_driver pn547_driver = {
 	.driver = {
 		.name = "pn547",
 		.of_match_table = pn547_of_match,
+		.pm = pm_sleep_ptr(&pn547_pm_ops),
 	},
 	.probe = pn547_probe,
 	.remove = pn547_remove,
