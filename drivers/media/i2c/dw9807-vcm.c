@@ -51,7 +51,8 @@
 #define DW9807_PW_MIN_DELAY_US		100
 #define DW9807_PW_DELAY_RANGE_US	10
 #define DW9807_RING_WAKE_DELAY_US	5000
-#define DW9807_RING_SETTLE_DELAY_US	15000
+#define DW9807_RING_MODE_DELAY_US	2000
+#define DW9807_RING_MAX_STEP		128
 
 #define MAX_RETRY		25
 
@@ -99,29 +100,39 @@ static int dw9807_i2c_check(struct i2c_client *client)
 	return status_result;
 }
 
+static int dw9807_wait_idle(struct i2c_client *client)
+{
+	int val, ret;
+
+	ret = readx_poll_timeout(dw9807_i2c_check, client, val, val <= 0,
+				 DW9807_CTRL_DELAY_US,
+				 MAX_RETRY * DW9807_CTRL_DELAY_US);
+	if (ret || val < 0) {
+		if (ret)
+			dev_warn(&client->dev,
+				 "Cannot do the write operation because VCM is busy\n");
+
+		return ret ? -EBUSY : val;
+	}
+
+	return 0;
+}
+
 static int dw9807_set_dac(struct i2c_client *client, u16 data)
 {
 	const char tx_data[3] = {
 		DW9807_MSB_ADDR, ((data >> 8) & 0x03), (data & 0xff)
 	};
-	int val, ret;
+	int ret;
 
 	/*
 	 * According to the datasheet, need to check the bus status before we
 	 * write VCM position. This ensure that we really write the value
 	 * into the register
 	 */
-	ret = readx_poll_timeout(dw9807_i2c_check, client, val, val <= 0,
-			DW9807_CTRL_DELAY_US, MAX_RETRY * DW9807_CTRL_DELAY_US);
-
-	if (ret || val < 0) {
-		if (ret) {
-			dev_warn(&client->dev,
-				"Cannot do the write operation because VCM is busy\n");
-		}
-
-		return ret ? -EBUSY : val;
-	}
+	ret = dw9807_wait_idle(client);
+	if (ret)
+		return ret;
 
 	/* Write VCM position to registers */
 	ret = i2c_master_send(client, tx_data, sizeof(tx_data));
@@ -135,6 +146,28 @@ static int dw9807_set_dac(struct i2c_client *client, u16 data)
 	return 0;
 }
 
+static int dw9807_ramp_dac(struct i2c_client *client, u16 from, u16 to,
+			   u16 step, unsigned int delay_us)
+{
+	int pos = from;
+	int target = to;
+	int ret;
+
+	while (pos != target) {
+		if (pos < target)
+			pos = min(pos + step, target);
+		else
+			pos = max(pos - step, target);
+
+		ret = dw9807_set_dac(client, pos);
+		if (ret)
+			return ret;
+		usleep_range(delay_us, delay_us + 100);
+	}
+
+	return 0;
+}
+
 static int dw9807_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct dw9807_device *dev_vcm = container_of(ctrl->handler,
@@ -142,6 +175,38 @@ static int dw9807_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
 		struct i2c_client *client = v4l2_get_subdevdata(&dev_vcm->sd);
+		u16 prev_val = dev_vcm->current_val;
+
+		if (dev_vcm->ring_control &&
+		    abs((int)ctrl->val - (int)prev_val) > DW9807_RING_MAX_STEP) {
+			const char direct_data[2] = { DW9807_CTL_ADDR, 0x00 };
+			const char ring_data[2] = {
+				DW9807_CTL_ADDR, DW9807_CTL_RING
+			};
+			int ret, ring_ret;
+
+			ret = dw9807_wait_idle(client);
+			if (ret)
+				return ret;
+
+			ret = i2c_master_send(client, direct_data,
+					      sizeof(direct_data));
+			if (ret < 0)
+				return ret;
+
+			ret = dw9807_ramp_dac(client, prev_val, ctrl->val,
+					      DW9807_CTRL_STEPS,
+					      DW9807_CTRL_DELAY_US);
+			usleep_range(DW9807_RING_MODE_DELAY_US,
+				     DW9807_RING_MODE_DELAY_US + 500);
+			ring_ret = i2c_master_send(client, ring_data,
+						   sizeof(ring_data));
+			if (ring_ret < 0 && !ret)
+				ret = ring_ret;
+
+			dev_vcm->current_val = ctrl->val;
+			return ret;
+		}
 
 		dev_vcm->current_val = ctrl->val;
 		return dw9807_set_dac(client, ctrl->val);
@@ -309,12 +374,29 @@ static int __maybe_unused dw9807_vcm_suspend(struct device *dev)
 
 	if (dw9807_dev->ring_control) {
 		if (dw9807_dev->current_val) {
-			ret = dw9807_set_dac(client, 0);
-			if (ret)
+			const char direct_data[2] = { DW9807_CTL_ADDR, 0x00 };
+
+			ret = dw9807_wait_idle(client);
+			if (ret) {
 				dev_err_once(dev, "%s I2C failure: %d",
 					     __func__, ret);
-			usleep_range(DW9807_RING_SETTLE_DELAY_US,
-				     DW9807_RING_SETTLE_DELAY_US + 1000);
+			} else {
+				ret = i2c_master_send(client, direct_data,
+						      sizeof(direct_data));
+				if (ret < 0)
+					dev_err(&client->dev,
+						"I2C write CTL fail ret = %d\n",
+						ret);
+				ret = dw9807_ramp_dac(client,
+						      dw9807_dev->current_val,
+						      0, DW9807_CTRL_STEPS,
+						      DW9807_CTRL_DELAY_US);
+				if (ret)
+					dev_err_once(dev, "%s I2C failure: %d",
+						     __func__, ret);
+				usleep_range(DW9807_RING_MODE_DELAY_US,
+					     DW9807_RING_MODE_DELAY_US + 500);
+			}
 		}
 	} else {
 		for (val = dw9807_dev->current_val & ~(DW9807_CTRL_STEPS - 1);
@@ -394,17 +476,22 @@ static int  __maybe_unused dw9807_vcm_resume(struct device *dev)
 				"I2C write RESONANCE fail ret = %d\n", ret);
 			goto err_disable;
 		}
+		if (dw9807_dev->current_val) {
+			ret = dw9807_ramp_dac(client, 0,
+					      dw9807_dev->current_val,
+					      DW9807_CTRL_STEPS,
+					      DW9807_CTRL_DELAY_US);
+			if (ret)
+				dev_err_ratelimited(dev, "%s I2C failure: %d",
+						    __func__, ret);
+			usleep_range(DW9807_RING_MODE_DELAY_US,
+				     DW9807_RING_MODE_DELAY_US + 500);
+		}
 		ret = i2c_master_send(client, ring_data, sizeof(ring_data));
 		if (ret < 0) {
 			dev_err(&client->dev, "I2C write RING fail ret = %d\n",
 				ret);
 			goto err_disable;
-		}
-		if (dw9807_dev->current_val) {
-			ret = dw9807_set_dac(client, dw9807_dev->current_val);
-			if (ret)
-				dev_err_ratelimited(dev, "%s I2C failure: %d",
-						    __func__, ret);
 		}
 	} else {
 		for (val = dw9807_dev->current_val % DW9807_CTRL_STEPS;
