@@ -78,6 +78,9 @@
  * Qualcomm ADSP, on the AFE port that feeds the amp. The firmware file holds
  * the cold start messages (24-bit packed) taken from the NXP container; they
  * are sent as one multi-message ("mm"), ending with SetRe25 from the MTP.
+ *
+ * Without it nothing limits the speaker, so the amp is only enabled once the
+ * DSP has accepted the messages.
  */
 #define TFADSP_MODULE_ID		0x1000B910
 #define TFADSP_PARAM_SEND_MSG		0x1000B921
@@ -91,8 +94,10 @@ struct tfa987x {
 	const struct firmware *fw;
 	const char *fw_name;
 	u32 dsp_port;
-	bool dsp_failed;
+	int dsp_tries;
 };
+
+#define TFADSP_TRIES			5
 
 static unsigned int tfadsp_delay_ms = 20;
 module_param(tfadsp_delay_ms, uint, 0644);
@@ -218,27 +223,41 @@ static void tfadsp_work(struct work_struct *work)
 		if (ret) {
 			dev_err(tfa->dev, "no TFADSP firmware %s: %d\n",
 				tfa->fw_name, ret);
-			tfa->dsp_failed = true;
-			return;
+			goto muted;
 		}
 	}
 
 	blob = kvzalloc(TFADSP_MAX_BLOB, GFP_KERNEL);
 	if (!blob)
-		return;
+		goto muted;
 
 	size = tfadsp_build(tfa, blob);
 	if (size < 0) {
 		dev_err(tfa->dev, "bad TFADSP firmware: %d\n", size);
-		tfa->dsp_failed = true;
-		goto out;
+		kvfree(blob);
+		goto muted;
 	}
 
 	ret = tfadsp_send(tfa, blob, size);
 	dev_info(tfa->dev, "TFADSP cold start, %d bytes to port 0x%x: %d\n",
 		 size, tfa->dsp_port, ret);
-out:
 	kvfree(blob);
+	if (ret) {
+		if (++tfa->dsp_tries < TFADSP_TRIES) {
+			schedule_delayed_work(&tfa->dsp_work,
+					      msecs_to_jiffies(tfadsp_delay_ms));
+			return;
+		}
+		goto muted;
+	}
+
+	regmap_update_bits(tfa->rmap, TFA987X_SYS_CTRL0,
+			   TFA987X_SYS_CTRL0_AMPE_MSK,
+			   TFA987X_SYS_CTRL0_AMPE_MSK);
+	return;
+
+muted:
+	dev_err(tfa->dev, "no speaker protection, keeping the amp off\n");
 }
 
 static int tfa987x_digital_mute(struct snd_soc_dai *codec_dai, int mute, int stream)
@@ -250,12 +269,14 @@ static int tfa987x_digital_mute(struct snd_soc_dai *codec_dai, int mute, int str
 	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
 
-	if (tfa->fw_name && !tfa->dsp_failed && tfadsp_enable) {
-		if (mute)
-			cancel_delayed_work(&tfa->dsp_work);
-		else
-			schedule_delayed_work(&tfa->dsp_work,
-					      msecs_to_jiffies(tfadsp_delay_ms));
+	if (mute) {
+		cancel_delayed_work_sync(&tfa->dsp_work);
+	} else if (tfa->fw_name && tfadsp_enable) {
+		/* The work enables the amp */
+		tfa->dsp_tries = 0;
+		schedule_delayed_work(&tfa->dsp_work,
+				      msecs_to_jiffies(tfadsp_delay_ms));
+		return 0;
 	}
 
 	snd_soc_component_update_bits(component, TFA987X_SYS_CTRL0,
