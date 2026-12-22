@@ -6,9 +6,15 @@
  * programmed in the charger. The cable type comes from the SM5705 MUIC
  * (second I2C address, read only); on a cable change the input limit and
  * fast-charge current are set like the stock Samsung battery driver does:
- * SDP 500/500 mA, CDP 1500/1500 mA, dedicated charger 1800/2100 mA. Outside
- * 10-45 C (gauge temperature) charging is capped at 500 mA. AICL, float
- * voltage, top-off and the safety timers stay as the bootloader set them.
+ * SDP 500/500 mA, CDP 1500/1500 mA, dedicated charger 1800/2100 mA.
+ *
+ * Battery temperature limits follow the stock sec_battery driver and the
+ * a9y18qlte device tree: no charging at 50 C and above or at 0 C and below;
+ * from 41 C the float voltage drops to 4.15 V and the current to 1300 mA,
+ * from 5 C down to 4.15 V and 850 mA, from 15 C down to 850 mA. While the
+ * float voltage is reduced, charging waits until the battery is below 4.0 V.
+ * Charging is switched with the nCHGEN pin.
+ *
  * The flash LED (FLED1) is driven over I2C: movie mode for the torch, flash
  * mode with the one-shot timer for the flash. Like the stock operation mode
  * table, the boost runs while the flash is on, or the torch without VBUS.
@@ -19,6 +25,7 @@
 
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/led-class-flash.h>
@@ -39,6 +46,9 @@
 #define SM5705_REG_VBUSCNTL	0x0d
 #define SM5705_REG_CHGCNTL2	0x10
 #define SM5705_REG_CHGCNTL4	0x12
+#define SM5705_REG_CHGCNTL5	0x13
+#define SM5705_REG_CHGCNTL7	0x15
+#define SM5705_REG_CHGCNTL8	0x16
 #define SM5705_REG_FLED1CNTL1	0x17
 #define SM5705_REG_FLED1CNTL2	0x18
 #define SM5705_REG_FLED1CNTL3	0x19
@@ -47,6 +57,15 @@
 
 #define CNTL_OP_MODE		GENMASK(2, 0)
 #define CNTL_OP_FLASH_BOOST	0x6
+
+#define CHGCNTL4_BATREG		GENMASK(5, 0)
+#define CHGCNTL4_AUTOSTOP	BIT(6)
+#define CHGCNTL5_TOPOFF		GENMASK(3, 0)
+#define CHGCNTL7_AUTOSET	BIT(1)
+#define CHGCNTL7_OVPSEL		BIT(2)
+#define CHGCNTL7_AICLEN		BIT(5)
+#define CHGCNTL7_AICLTH		GENMASK(7, 6)	/* 0: 4.5 V */
+#define CHGCNTL8_TOPOFF_TMR	GENMASK(4, 3)	/* 3: 45 minutes */
 
 #define FLEDCNTL1_MODE		GENMASK(1, 0)
 #define FLED_MODE_OFF		0x0
@@ -102,10 +121,37 @@
 #define SM5705_INPUT_MAX_MA	3275
 #define SM5705_FASTCHG_MAX_MA	3250
 #define SM5705_POLL_MS		1000
-#define SM5705_TEMP_MIN		100	/* 0.1 C */
-#define SM5705_TEMP_MAX		450
-#define SM5705_TEMP_HYST	20
-#define SM5705_COLD_HOT_MA	500
+#define SM5705_FLOAT_MAX_MV	4350
+#define SM5705_FLOAT_MIN_MV	4010
+#define SM5705_FLOAT_REDUCED_MV	4150
+#define SM5705_REDUCED_START_UV	4000000
+#define SM5705_TOPOFF_MA	185
+#define SM5705_NO_TEMP_MA	500
+
+enum sm5705_temp_zone {
+	SM5705_ZONE_UNKNOWN,	/* no reading: 4.15 V, 500 mA */
+	SM5705_ZONE_COLD,	/* no charging */
+	SM5705_ZONE_CHILLY,	/* 4.15 V, 850 mA */
+	SM5705_ZONE_COOL,	/* 850 mA */
+	SM5705_ZONE_NORMAL,
+	SM5705_ZONE_WARM,	/* 4.15 V, 1300 mA */
+	SM5705_ZONE_HOT,	/* no charging */
+};
+
+static const struct {
+	const char *name;
+	bool charge;
+	bool reduced;
+	u32 max_ma;
+} sm5705_zones[] = {
+	[SM5705_ZONE_UNKNOWN]	= { "unknown", true, true, SM5705_NO_TEMP_MA },
+	[SM5705_ZONE_COLD]	= { "cold", false, true, 850 },
+	[SM5705_ZONE_CHILLY]	= { "chilly", true, true, 850 },
+	[SM5705_ZONE_COOL]	= { "cool", true, false, 850 },
+	[SM5705_ZONE_NORMAL]	= { "normal", true, false, SM5705_FASTCHG_MAX_MA },
+	[SM5705_ZONE_WARM]	= { "warm", true, true, 1300 },
+	[SM5705_ZONE_HOT]	= { "hot", false, true, 1300 },
+};
 
 struct sm5705_chg {
 	struct i2c_client *client;
@@ -115,7 +161,12 @@ struct sm5705_chg {
 	struct mutex lock;
 	enum power_supply_usb_type type;
 	bool online;
-	bool temp_limited;
+	bool awake;
+	bool enabled;
+	bool hold;
+	enum sm5705_temp_zone zone;
+	struct gpio_desc *enable;
+	u32 float_mv;
 	int chgtype;
 	int devt1;
 	int devt3;
@@ -155,8 +206,7 @@ static int sm5705_chg_set_input_ma(struct sm5705_chg *chg, u32 ma)
 static int sm5705_chg_set_charge_ma(struct sm5705_chg *chg, u32 ma)
 {
 	ma = clamp(ma, 200U, min(chg->max_charge_ma, SM5705_FASTCHG_MAX_MA));
-	if (chg->temp_limited)
-		ma = min(ma, SM5705_COLD_HOT_MA);
+	ma = min(ma, sm5705_zones[chg->zone].max_ma);
 	return i2c_smbus_write_byte_data(chg->client, SM5705_REG_CHGCNTL2,
 					 ((ma - 100) / 50) & 0x3f);
 }
@@ -246,35 +296,139 @@ static void sm5705_chg_apply_cable(struct sm5705_chg *chg)
 	sm5705_chg_set_input_ma(chg, in_ma);
 	sm5705_chg_set_charge_ma(chg, chg_ma);
 	dev_info(&chg->client->dev, "cable %d: input %u mA, charge %u mA%s\n",
-		 chg->type, in_ma, chg_ma, chg->temp_limited ? " (temperature limited)" : "");
+		 chg->type, in_ma, min(chg_ma, sm5705_zones[chg->zone].max_ma),
+		 sm5705_zones[chg->zone].max_ma < chg_ma ? " (temperature limited)" : "");
+}
+
+static int sm5705_chg_apply_float(struct sm5705_chg *chg)
+{
+	u32 mv = chg->float_mv;
+
+	if (sm5705_zones[chg->zone].reduced)
+		mv = min(mv, SM5705_FLOAT_REDUCED_MV);
+	return sm5705_chg_update(chg, SM5705_REG_CHGCNTL4, CHGCNTL4_BATREG,
+				 (mv - 4010) / 10 + 2);
+}
+
+static void sm5705_chg_apply_zone(struct sm5705_chg *chg)
+{
+	bool enable = sm5705_zones[chg->zone].charge && !chg->hold;
+	int ret;
+
+	if (!enable)
+		gpiod_direction_output(chg->enable, 0);
+
+	ret = sm5705_chg_apply_float(chg);
+	if (!ret)
+		ret = sm5705_chg_set_charge_ma(chg, chg->charge_ma);
+	if (ret) {
+		/* Do not charge with limits that may not have been written */
+		dev_err(&chg->client->dev, "failed to set the charge limits: %d\n", ret);
+		enable = false;
+	}
+
+	gpiod_direction_output(chg->enable, enable);
+	chg->enabled = enable;
+}
+
+/* Thresholds in 0.1 C; each limit is left at its own recovery temperature */
+static enum sm5705_temp_zone sm5705_chg_temp_zone(enum sm5705_temp_zone old, int temp)
+{
+	if (temp >= 500 || (old == SM5705_ZONE_HOT && temp > 450))
+		return SM5705_ZONE_HOT;
+	if (temp <= 0 || (old == SM5705_ZONE_COLD && temp < 50))
+		return SM5705_ZONE_COLD;
+	if (temp >= 410 || (old >= SM5705_ZONE_WARM && temp > 390))
+		return SM5705_ZONE_WARM;
+	if (temp <= 50 ||
+	    ((old == SM5705_ZONE_COLD || old == SM5705_ZONE_CHILLY) && temp < 100))
+		return SM5705_ZONE_CHILLY;
+	if (temp <= 150 ||
+	    (old >= SM5705_ZONE_COLD && old <= SM5705_ZONE_COOL && temp < 200))
+		return SM5705_ZONE_COOL;
+	return SM5705_ZONE_NORMAL;
 }
 
 static bool sm5705_chg_check_temp(struct sm5705_chg *chg)
 {
-	union power_supply_propval val;
+	enum sm5705_temp_zone zone = SM5705_ZONE_UNKNOWN;
+	union power_supply_propval temp, volt;
 	struct power_supply *bat;
-	bool limited = chg->temp_limited;
+	bool have_volt = false;
+	bool hold = chg->hold;
+	bool enable;
 
 	bat = power_supply_get_by_name("battery");
-	if (!bat)
-		return false;
-	if (!power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &val)) {
-		if (val.intval < SM5705_TEMP_MIN || val.intval > SM5705_TEMP_MAX)
-			limited = true;
-		else if (val.intval >= SM5705_TEMP_MIN + SM5705_TEMP_HYST &&
-			 val.intval <= SM5705_TEMP_MAX - SM5705_TEMP_HYST)
-			limited = false;
+	if (bat) {
+		if (!power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &temp))
+			zone = sm5705_chg_temp_zone(chg->zone, temp.intval);
+		have_volt = !power_supply_get_property(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt);
+		power_supply_put(bat);
 	}
-	power_supply_put(bat);
 
-	if (limited == chg->temp_limited)
+	/* A lost reading must not restart charging that heat or cold stopped */
+	if (zone == SM5705_ZONE_UNKNOWN && !sm5705_zones[chg->zone].charge)
 		return false;
-	chg->temp_limited = limited;
-	dev_info(&chg->client->dev, "battery temperature %s, charge current %u mA\n",
-		 limited ? "out of range" : "back in range",
-		 limited ? min(chg->charge_ma, SM5705_COLD_HOT_MA) : chg->charge_ma);
-	sm5705_chg_set_charge_ma(chg, chg->charge_ma);
+
+	if (!sm5705_zones[zone].reduced)
+		hold = false;
+	else if (have_volt && volt.intval < SM5705_REDUCED_START_UV)
+		hold = false;
+	else if (have_volt && zone != SM5705_ZONE_UNKNOWN &&
+		 (chg->zone == SM5705_ZONE_UNKNOWN || !sm5705_zones[chg->zone].reduced))
+		hold = true;
+
+	enable = sm5705_zones[zone].charge && !hold;
+	if (zone == chg->zone && hold == chg->hold && enable == chg->enabled)
+		return false;
+
+	if (zone != chg->zone || hold != chg->hold)
+		dev_info(&chg->client->dev, "battery temperature %s, charging %s\n",
+			 sm5705_zones[zone].name,
+			 enable ? "on" : "off");
+	chg->zone = zone;
+	chg->hold = hold;
+	sm5705_chg_apply_zone(chg);
 	return true;
+}
+
+static void sm5705_chg_stay_awake(struct sm5705_chg *chg, bool awake)
+{
+	if (awake == chg->awake)
+		return;
+	chg->awake = awake;
+	if (awake)
+		pm_stay_awake(&chg->client->dev);
+	else
+		pm_relax(&chg->client->dev);
+}
+
+static void sm5705_chg_relax(void *data)
+{
+	sm5705_chg_stay_awake(data, false);
+}
+
+/* What the stock driver programs at probe, with its final top-off current */
+static int sm5705_chg_hw_init(struct sm5705_chg *chg)
+{
+	int ret;
+
+	ret = sm5705_chg_update(chg, SM5705_REG_CHGCNTL5, CHGCNTL5_TOPOFF,
+				(SM5705_TOPOFF_MA - 100) / 25);
+	if (!ret)
+		ret = sm5705_chg_update(chg, SM5705_REG_CHGCNTL8, CHGCNTL8_TOPOFF_TMR,
+					CHGCNTL8_TOPOFF_TMR);
+	if (!ret)
+		ret = sm5705_chg_update(chg, SM5705_REG_CHGCNTL4, CHGCNTL4_AUTOSTOP,
+					CHGCNTL4_AUTOSTOP);
+	if (!ret)
+		ret = sm5705_chg_update(chg, SM5705_REG_CHGCNTL7,
+					CHGCNTL7_AICLTH | CHGCNTL7_AICLEN |
+					CHGCNTL7_OVPSEL | CHGCNTL7_AUTOSET,
+					CHGCNTL7_AICLEN | CHGCNTL7_OVPSEL);
+	if (!ret)
+		ret = sm5705_chg_apply_float(chg);
+	return ret;
 }
 
 static int sm5705_fled_update_op_mode(struct sm5705_chg *chg)
@@ -496,7 +650,7 @@ static void sm5705_chg_work(struct work_struct *work)
 	struct sm5705_chg *chg = container_of(work, struct sm5705_chg, work.work);
 	enum power_supply_usb_type type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	bool changed = false;
-	int s1;
+	int s1, s2;
 
 	mutex_lock(&chg->lock);
 	s1 = sm5705_chg_read(chg, SM5705_REG_STATUS1);
@@ -515,8 +669,20 @@ static void sm5705_chg_work(struct work_struct *work)
 			sm5705_fled_update_op_mode(chg);
 		if (changed && online)
 			sm5705_chg_apply_cable(chg);
-		if (online && sm5705_chg_check_temp(chg))
-			changed = true;
+		if (online) {
+			if (sm5705_chg_check_temp(chg))
+				changed = true;
+			s2 = sm5705_chg_read(chg, SM5705_REG_STATUS2);
+			/* The temperature is only watched while awake */
+			sm5705_chg_stay_awake(chg, chg->enabled &&
+					      (s2 < 0 || !(s2 & STATUS2_DONE)));
+		} else {
+			if (chg->hold) {
+				chg->hold = false;
+				sm5705_chg_apply_zone(chg);
+			}
+			sm5705_chg_stay_awake(chg, false);
+		}
 	}
 	mutex_unlock(&chg->lock);
 
@@ -587,6 +753,10 @@ static int sm5705_chg_get_property(struct power_supply *psy,
 			return -EIO;
 		if (s1 & STATUS1_VBUSOVP)
 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+		else if (chg->zone == SM5705_ZONE_HOT)
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (chg->zone == SM5705_ZONE_COLD)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
 		else if (s2 & STATUS2_BATOVP)
 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		else if (s3 & STATUS3_THEMSHDN)
@@ -644,6 +814,12 @@ static int sm5705_chg_set_property(struct power_supply *psy,
 		chg->charge_ma = val->intval / 1000;
 		ret = sm5705_chg_set_charge_ma(chg, chg->charge_ma);
 		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		/* Lets userspace lower the float voltage of an aged battery */
+		chg->float_mv = clamp(val->intval / 1000, SM5705_FLOAT_MIN_MV,
+				      SM5705_FLOAT_MAX_MV);
+		ret = sm5705_chg_apply_float(chg);
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -658,6 +834,7 @@ static int sm5705_chg_property_is_writeable(struct power_supply *psy,
 					    enum power_supply_property psp)
 {
 	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
+	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE ||
 	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
 }
 
@@ -690,7 +867,6 @@ static void sm5705_chg_unregister_muic(void *data)
 	i2c_unregister_device(data);
 }
 
-
 static void sm5705_chg_restore_irq_mask(void *data)
 {
 	struct sm5705_chg *chg = data;
@@ -712,6 +888,8 @@ static int sm5705_chg_probe(struct i2c_client *client)
 	chg->type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	chg->max_input_ma = 1800;
 	chg->max_charge_ma = 2100;
+	chg->charge_ma = 500;
+	chg->float_mv = SM5705_FLOAT_MAX_MV;
 	ret = devm_mutex_init(dev, &chg->lock);
 	if (ret)
 		return ret;
@@ -731,6 +909,18 @@ static int sm5705_chg_probe(struct i2c_client *client)
 		return dev_err_probe(dev, cntl, "failed to read the operation mode\n");
 	chg->op_mode = cntl & CNTL_OP_MODE;
 	dev_info(dev, "SM5705 charger, device id %#x, op mode %#x\n", id, chg->op_mode);
+
+	/* Keep the state the bootloader left until the temperature is known */
+	chg->enable = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
+	if (IS_ERR(chg->enable))
+		return dev_err_probe(dev, PTR_ERR(chg->enable), "failed to get the enable GPIO\n");
+
+	ret = sm5705_chg_hw_init(chg);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set up the charger\n");
+	ret = devm_add_action_or_reset(dev, sm5705_chg_relax, chg);
+	if (ret)
+		return ret;
 
 	cfg.drv_data = chg;
 	cfg.fwnode = dev_fwnode(dev);

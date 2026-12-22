@@ -450,6 +450,13 @@
 		input-enable;
 	};
 
+	charger_en_default: charger-en-default-state {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	charger_int_default: charger-int-default-state {
 		pins = "gpio69";
 		function = "gpio";
@@ -1283,7 +1290,8 @@
 			reg-names = "charger", "muic";
 			interrupts-extended = <&tlmm 69 IRQ_TYPE_LEVEL_LOW>;
 			pinctrl-names = "default";
-			pinctrl-0 = <&charger_int_default>;
+			pinctrl-0 = <&charger_int_default>, <&charger_en_default>;
+			enable-gpios = <&tlmm 63 GPIO_ACTIVE_LOW>;
 			wakeup-source;
 
 			led {
