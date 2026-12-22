@@ -102,6 +102,7 @@ struct a96t3x6_data {
 	int grip_int;			/* irq pin gpio */
 	const char *dvdd_vreg_name;		/* regulator name */
 	struct regulator *dvdd_vreg;	/* regulator */
+	bool dvdd_on;			/* we hold an enable on dvdd_vreg */
 	int (*power)(void *, bool on);	/* power onoff function ptr */
 	const char *chipid;
 	const char *fw_path;
@@ -1594,10 +1595,16 @@ static int a96t3x6_fw_check(struct a96t3x6_data *data)
 		SENSOR_ERR("i2c fail(%d), addr[%d]\n", ret, data->client->addr);
 
 	ret = a96t3x6_load_fw_kernel(data);
-	if (ret)
-		SENSOR_ERR("failed load_fw_kernel(%d)\n", ret);
-	else
-		SENSOR_INFO("fw version read success (%d)\n", ret);
+	if (ret) {
+		/*
+		 * Without an image there is nothing to compare with or to
+		 * write: an update would only erase the chip. Keep what it has.
+		 */
+		SENSOR_ERR("failed load_fw_kernel(%d), keep IC fw 0x%x\n",
+			ret, data->fw_ver);
+		return data->md_ver ? 0 : ret;
+	}
+	SENSOR_INFO("fw version read success (%d)\n", ret);
 
 	if (data->md_ver != data->md_ver_bin) {
 		SENSOR_ERR("MD version is different.(IC %x, BN %x). Do force FW update\n",
@@ -1649,25 +1656,29 @@ static int a96t3x6_power_onoff(void *pdata, bool on)
 
 	// To enter into firmware download mode, power must be turned OFF and ON,
 	// so regulator must be enabled and disabled not more than one time.
+	// Count only our own enable: the boot loader or another user may already
+	// have the rail on.
 	if (on) {
 		if (data->dvdd_vreg) {
-			if (reg_enabled == 0) {
+			if (!data->dvdd_on) {
 				ret = regulator_enable(data->dvdd_vreg);
 				if (ret) {
 					SENSOR_ERR("dvdd reg enable fail\n");
 					return ret;
 				}
+				data->dvdd_on = true;
 				SENSOR_INFO("dvdd_vreg turned on\n");
 			}
 		}
 	} else {
 		if (data->dvdd_vreg) {
-			if (reg_enabled == 1) {
+			if (data->dvdd_on) {
 				ret = regulator_disable(data->dvdd_vreg);
 				if (ret) {
 					SENSOR_ERR("dvdd reg disable fail\n");
 					return ret;
 				}
+				data->dvdd_on = false;
 				SENSOR_INFO("dvdd_vreg turned off\n");
 			}
 		}
