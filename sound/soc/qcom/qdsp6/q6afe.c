@@ -382,6 +382,8 @@
 #define AFE_API_VERSION_SLOT_MAPPING_CONFIG	1
 #define AFE_API_VERSION_CODEC_DMA_CONFIG	1
 
+#define AFE_CLK_RETRIES 25
+#define AFE_CLK_RETRY_MS 20
 #define TIMEOUT_MS 3000
 #define AFE_CMD_RESP_AVAIL	0
 #define AFE_CMD_RESP_NONE	1
@@ -1247,6 +1249,7 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 {
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
 	struct afe_clk_set cset = {0,};
+	int retry, ret;
 
 	cset.clk_set_minor_version = AFE_API_VERSION_CLOCK_SET;
 	cset.clk_id = clk_id;
@@ -1255,9 +1258,23 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 	cset.clk_root = clk_root;
 	cset.enable = !!freq;
 
-	return q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
-			       AFE_MODULE_CLOCK_SET, sizeof(cset),
-			       AFE_CLK_TOKEN);
+	/*
+	 * Right after the audio domain comes up the DSP reports itself ready but
+	 * can still reject clock requests. Give it time to settle.
+	 */
+	for (retry = 0; ; retry++) {
+		ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
+				      AFE_MODULE_CLOCK_SET, sizeof(cset),
+				      AFE_CLK_TOKEN);
+		if (ret != -EINVAL || !freq || retry == AFE_CLK_RETRIES)
+			break;
+		msleep(AFE_CLK_RETRY_MS);
+	}
+	if (!ret && retry)
+		dev_info(afe->dev, "clock %#x enabled after %d retries\n",
+			 clk_id, retry);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_lpass_clock);
 
