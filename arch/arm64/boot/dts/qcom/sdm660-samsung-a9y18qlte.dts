@@ -731,6 +731,7 @@
 			regulator-max-microvolt = <3100000>;
 			regulator-enable-ramp-delay = <250>;
 			regulator-allow-set-load;
+			regulator-system-load = <22000>;
 		};
 
 		vreg_l3b_2p8: l3 {
@@ -753,6 +754,8 @@
 			regulator-max-microvolt = <2960000>;
 			regulator-enable-ramp-delay = <250>;
 			regulator-allow-set-load;
+			/* tflash_en_reg does not pass on the load of the card */
+			regulator-system-load = <800000>;
 		};
 
 		vreg_l6b_3p0: l6 {
