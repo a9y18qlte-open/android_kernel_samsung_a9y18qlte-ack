@@ -170,6 +170,17 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 	return ret;
 }
 
+static bool qcom_pon_has_modes(struct device_node *np)
+{
+	struct property *prop;
+
+	for_each_property_of_node(np, prop)
+		if (!strncmp(prop->name, "mode-", 5))
+			return true;
+
+	return false;
+}
+
 static int qcom_pon_probe(struct platform_device *pdev)
 {
 	struct qcom_pon *pon;
@@ -195,7 +206,12 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 
-	if (reason_shift != NO_REASON_SHIFT) {
+	/*
+	 * The reboot-mode class names its device after the driver, so only one
+	 * PON can register. A secondary PMIC has no modes and does not need it.
+	 */
+	if (reason_shift != NO_REASON_SHIFT &&
+	    qcom_pon_has_modes(pdev->dev.of_node)) {
 		pon->reboot_mode.dev = &pdev->dev;
 		pon->reason_shift = reason_shift;
 		pon->reboot_mode.write = qcom_pon_reboot_mode_write;
