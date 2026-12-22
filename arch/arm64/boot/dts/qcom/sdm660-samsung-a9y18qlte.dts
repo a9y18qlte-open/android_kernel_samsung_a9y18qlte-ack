@@ -361,7 +361,7 @@
 	status = "okay";
 };
 
-&cdsp_pil {
+&remoteproc_cdsp {
 	firmware-name = "ap/image/cdsp.mdt";
 	status = "okay";
 };
@@ -643,6 +643,9 @@
 };
 
 &mdss_dsi0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
 	vdda-supply = <&vreg_l1a_1p225>;
 	status = "okay";
 
@@ -932,12 +935,12 @@
 	};
 
 	dai@81 {
-		reg = <INT0_MI2S_RX>;
+		reg = <LPI_MI2S_RX_0>;
 		qcom,sd-lines = <0 1>;
 	};
 
 	dai@88 {
-		reg = <INT3_MI2S_TX>;
+		reg = <LPI_MI2S_TX_3>;
 		qcom,sd-lines = <0 1>;
 	};
 };
@@ -1059,7 +1062,7 @@
 		link-name = "Internal MI2S Playback";
 
 		cpu {
-			sound-dai = <&q6afedai INT0_MI2S_RX>;
+			sound-dai = <&q6afedai LPI_MI2S_RX_0>;
 		};
 
 		platform {
@@ -1075,7 +1078,7 @@
 		link-name = "Internal MI2S Capture";
 
 		cpu {
-			sound-dai = <&q6afedai INT3_MI2S_TX>;
+			sound-dai = <&q6afedai LPI_MI2S_TX_3>;
 		};
 
 		platform {

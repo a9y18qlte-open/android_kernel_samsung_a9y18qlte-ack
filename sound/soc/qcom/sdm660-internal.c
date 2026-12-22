@@ -130,7 +130,7 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 						     TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
 		}
 		break;
-	case INT0_MI2S_RX:
+	case LPI_MI2S_RX_0:
 		data->int0_mi2s_clk_count++;
 		if (data->int0_mi2s_clk_count == 1)
 			snd_soc_dai_set_sysclk(cpu,
@@ -145,7 +145,7 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 		snd_soc_dai_set_fmt(cpu, SND_SOC_DAIFMT_CBP_CFP);
 
 		break;
-	case INT3_MI2S_TX:
+	case LPI_MI2S_TX_3:
 		data->int3_mi2s_clk_count++;
 		if (data->int3_mi2s_clk_count == 1)
 			snd_soc_dai_set_sysclk(cpu,
@@ -206,7 +206,7 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
-	case INT0_MI2S_RX:
+	case LPI_MI2S_RX_0:
 		data->int0_mi2s_clk_count--;
 		if (data->int0_mi2s_clk_count == 0)
 			snd_soc_dai_set_sysclk(cpu,
@@ -214,7 +214,7 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
-	case INT3_MI2S_TX:
+	case LPI_MI2S_TX_3:
 		data->int3_mi2s_clk_count--;
 		if (data->int3_mi2s_clk_count == 0)
 			snd_soc_dai_set_sysclk(cpu,
@@ -291,8 +291,8 @@ static int snd_sdm660_int_hw_params(struct snd_pcm_substream *stream,
 			return ret;
 		}
 		break;
-	case INT0_MI2S_RX:
-	case INT3_MI2S_TX:
+	case LPI_MI2S_RX_0:
+	case LPI_MI2S_TX_3:
 	case TERTIARY_MI2S_RX:
 	default:
 		break;
@@ -352,7 +352,7 @@ static int sdm660_int_dai_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_card *card = rtd->card;
 	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
-	/* first codec on INT0_MI2S_RX must be the analog codec */
+	/* first codec on LPI_MI2S_RX_0 must be the analog codec */
 	struct snd_soc_dai *codec = snd_soc_rtd_to_codec(rtd, 0);
 	struct snd_jack *jack;
 	int ret;
@@ -382,7 +382,7 @@ static int sdm660_int_dai_init(struct snd_soc_pcm_runtime *rtd)
 	}
 
 	switch (cpu->id) {
-	case INT0_MI2S_RX:
+	case LPI_MI2S_RX_0:
 		jack = data->jack.jack;
 
 		jack->private_data = codec->component;
