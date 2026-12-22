@@ -1244,6 +1244,9 @@
 		fuel-gauge@71 {
 			compatible = "siliconmitus,sm5705-fuel-gauge";
 			reg = <0x71>;
+			/* Battery thermistor */
+			io-channels = <&pm660_adc ADC5_AMUX_THM5_100K_PU>;
+			io-channel-names = "temp";
 		};
 	};
 

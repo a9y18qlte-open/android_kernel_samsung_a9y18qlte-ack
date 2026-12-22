@@ -4,12 +4,17 @@
  *
  * The gauge is powered from the battery and keeps the model the stock
  * Samsung firmware loaded into it, so this driver never writes to it: it
- * only reports SOC, voltage, OCV, current and the gauge temperature.
+ * only reports SOC, voltage, OCV, current and temperature. The battery
+ * temperature comes from the pack thermistor on a PMIC ADC channel, like the
+ * stock battery driver; the gauge's own sensor reads several degrees off and
+ * is only used when no "temp" IIO channel is described.
  * Register formats from the Samsung a9y18qlte 4.4 kernel
  * (drivers/battery_v2/sm5705_fuelgauge.c).
  */
 
+#include <linux/fixp-arith.h>
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
@@ -24,7 +29,44 @@
 struct sm5705_fg {
 	struct i2c_client *client;
 	struct power_supply *psy;
+	struct iio_channel *temp;
 };
+
+/*
+ * The ADC driver converts with a generic 100k NTC curve that is up to 1.6 C
+ * low for this pack. Map its reading to the stock battery,temp_table_*
+ * temperature. Both in 0.1 C.
+ */
+static const struct {
+	int adc;
+	int temp;
+} sm5705_fg_temp_map[] = {
+	{ -206, -200 }, { -159, -150 }, { -110, -100 }, { -59, -50 },
+	{ -9, 0 }, { 41, 50 }, { 92, 100 }, { 142, 150 }, { 191, 200 },
+	{ 241, 250 }, { 289, 300 }, { 337, 350 }, { 386, 400 }, { 436, 450 },
+	{ 484, 500 }, { 534, 550 }, { 582, 600 }, { 637, 650 }, { 686, 700 },
+	{ 734, 750 }, { 785, 800 }, { 836, 850 }, { 886, 900 },
+};
+
+static int sm5705_fg_battery_temp(struct sm5705_fg *fg, int *temp)
+{
+	int i, ret, mdeg, adc;
+
+	ret = iio_read_channel_processed(fg->temp, &mdeg);
+	if (ret < 0)
+		return ret;
+
+	adc = clamp(mdeg / 100, sm5705_fg_temp_map[0].adc,
+		    sm5705_fg_temp_map[ARRAY_SIZE(sm5705_fg_temp_map) - 1].adc);
+	for (i = 1; i < ARRAY_SIZE(sm5705_fg_temp_map) - 1; i++)
+		if (adc <= sm5705_fg_temp_map[i].adc)
+			break;
+	*temp = fixp_linear_interpolate(sm5705_fg_temp_map[i - 1].adc,
+					sm5705_fg_temp_map[i - 1].temp,
+					sm5705_fg_temp_map[i].adc,
+					sm5705_fg_temp_map[i].temp, adc);
+	return 0;
+}
 
 static int sm5705_fg_read_word(struct sm5705_fg *fg, u8 reg)
 {
@@ -95,6 +137,8 @@ static int sm5705_fg_get_property(struct power_supply *psy,
 			val->intval = -val->intval;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP:
+		if (fg->temp)
+			return sm5705_fg_battery_temp(fg, &val->intval);
 		raw = sm5705_fg_read_word(fg, SM5705_REG_TEMPERATURE);
 		if (raw < 0)
 			return raw;
@@ -150,6 +194,14 @@ static int sm5705_fg_probe(struct i2c_client *client)
 		return -ENOMEM;
 	fg->client = client;
 
+	fg->temp = devm_iio_channel_get(dev, "temp");
+	if (IS_ERR(fg->temp)) {
+		if (PTR_ERR(fg->temp) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(fg->temp),
+					     "failed to get the battery thermistor\n");
+		fg->temp = NULL;
+	}
+
 	id = i2c_smbus_read_byte_data(client, SM5705_REG_DEVICE_ID);
 	if (id < 0)
 		return dev_err_probe(dev, id, "failed to read device id\n");
@@ -180,4 +232,5 @@ static struct i2c_driver sm5705_fg_driver = {
 module_i2c_driver(sm5705_fg_driver);
 
 MODULE_DESCRIPTION("Silicon Mitus SM5705 fuel gauge (read-only)");
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_LICENSE("GPL");
