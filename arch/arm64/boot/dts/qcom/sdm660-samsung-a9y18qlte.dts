@@ -1152,6 +1152,38 @@
 			sound-dai = <&tfa9872>;
 		};
 	};
+
+	bt-sco-rx-dai-link {
+		link-name = "Bluetooth SCO Playback";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&btfm 0>;
+		};
+	};
+
+	bt-sco-tx-dai-link {
+		link-name = "Bluetooth SCO Capture";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&btfm 1>;
+		};
+	};
 };
 
 &blsp2_uart1 {
