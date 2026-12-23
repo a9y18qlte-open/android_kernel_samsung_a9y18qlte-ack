@@ -1491,6 +1491,9 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
+	/* Drop the performance state and bandwidth votes of the OPP */
+	dev_pm_opp_set_rate(dev, 0);
+
 	for (i = 0; i < dpu_kms->num_paths; i++)
 		icc_set_bw(dpu_kms->path[i], 0, 0);
 
@@ -1505,8 +1508,17 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 	struct drm_encoder *encoder;
 	struct drm_device *ddev;
+	struct clk *core_clk;
 
 	ddev = dpu_kms->dev;
+
+	/* The clock kept its rate, so take the votes for it again */
+	core_clk = msm_clk_bulk_get_clock(dpu_kms->clocks, dpu_kms->num_clocks, "core");
+	rc = dev_pm_opp_set_rate(dev, clk_get_rate(core_clk));
+	if (rc) {
+		DPU_ERROR("failed to restore the OPP rc:%d\n", rc);
+		return rc;
+	}
 
 	rc = clk_bulk_prepare_enable(dpu_kms->num_clocks, dpu_kms->clocks);
 	if (rc) {
