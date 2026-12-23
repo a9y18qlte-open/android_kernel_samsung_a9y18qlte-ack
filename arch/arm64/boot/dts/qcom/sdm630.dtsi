@@ -2590,6 +2590,7 @@
 				 <&mmcc BIMC_SMMU_AXI_CLK>;
 			clock-names = "iface-mm", "iface-smmu",
 				      "bus-smmu";
+			interconnects = <&mnoc MASTER_MDP_P0 &bimc SLAVE_EBI>;
 			#global-interrupts = <2>;
 			#iommu-cells = <1>;
 

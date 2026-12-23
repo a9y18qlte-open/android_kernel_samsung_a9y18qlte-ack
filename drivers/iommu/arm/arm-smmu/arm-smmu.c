@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -2115,6 +2116,13 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
 
+/*
+ * On some SoCs the bus clock only turns on while the interconnect has a
+ * bandwidth vote. Runtime resume can be atomic, where the vote cannot be
+ * changed, so hold it all the time except in system sleep.
+ */
+#define ARM_SMMU_MIN_ICC_BW	MBps_to_icc(400)
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -2181,6 +2189,15 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return err;
 	}
 	smmu->num_clks = err;
+
+	smmu->icc_path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(smmu->icc_path))
+		return dev_err_probe(dev, PTR_ERR(smmu->icc_path),
+				     "failed to get interconnect path\n");
+
+	err = icc_set_bw(smmu->icc_path, 0, ARM_SMMU_MIN_ICC_BW);
+	if (err)
+		return err;
 
 	err = clk_bulk_prepare_enable(smmu->num_clks, smmu->clks);
 	if (err)
@@ -2312,6 +2329,10 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 	int ret;
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
 
+	ret = icc_set_bw(smmu->icc_path, 0, ARM_SMMU_MIN_ICC_BW);
+	if (ret)
+		return ret;
+
 	ret = clk_bulk_prepare(smmu->num_clks, smmu->clks);
 	if (ret)
 		return ret;
@@ -2340,6 +2361,7 @@ static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
 
 clk_unprepare:
 	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
+	icc_set_bw(smmu->icc_path, 0, 0);
 	return ret;
 }
 
