@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/anon_inodes.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
 #include <linux/file.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_secure_heap.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/kernel_read_file.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_wakeup.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -26,7 +31,8 @@
 
 #define SKEYMAST_IMAGE_SIZE SZ_2M
 #define SKEYMAST_SGLIST_SIZE 32
-#define QSEE_SGLIST_CONTIGUOUS_64BIT (BIT(31) | BIT(30))
+#define QSEE_SGLIST_CONTIGUOUS BIT(31)
+#define QSEE_SGLIST_64BIT BIT(30)
 #define QSEE_OWNER_OS 50
 #define QSEE_OWNER_APPS 48
 #define QSEE_APP_MGR 1
@@ -435,10 +441,17 @@ static int fingerprint_prepare_authhat(u8 *buffer,
 /* A buffer that QSEE reaches through an address inside the request. */
 struct qsee_shared {
 	struct file *file;	/* keeps the buffer allocated */
+	const struct sg_table *table; /* of a protected buffer, else NULL */
 	phys_addr_t phys;
 	u32 size;
 	u32 offset;		/* of the address in the request */
 };
+
+/* How a request describes a buffer that is not contiguous. */
+struct qsee_sg_entry {
+	__le64 phys;
+	__le32 size;
+} __packed;
 
 /* Entry of the table that tells QSEE where the request holds addresses. */
 struct qsee_sglist_entry {
@@ -447,6 +460,49 @@ struct qsee_sglist_entry {
 };
 static_assert(sizeof(struct qsee_sglist_entry) * QCOM_WIDEVINE_MAX_BUFFERS ==
 	      SKEYMAST_SGLIST_SIZE);
+
+/* Bytes that the addresses of a buffer take in the request. */
+static size_t qsee_shared_len(const struct qsee_shared *shared)
+{
+	if (shared->table && shared->table->orig_nents > 1)
+		return array_size(shared->table->orig_nents, sizeof(struct qsee_sg_entry));
+	return sizeof(__le64);
+}
+
+static int qsee_shared_fill(const struct qsee_shared *shared, u8 *request, u32 request_size,
+			    struct qsee_sglist_entry *entry)
+{
+	struct qsee_sg_entry *sg_entry = (void *)(request + shared->offset);
+	phys_addr_t phys = shared->phys;
+	size_t size = shared->size;
+	struct scatterlist *sg;
+	int i;
+
+	if (shared->offset & QSEE_SGLIST_CONTIGUOUS || shared->offset & QSEE_SGLIST_64BIT ||
+	    shared->offset > request_size ||
+	    request_size - shared->offset < qsee_shared_len(shared))
+		return -EINVAL;
+
+	if (shared->table && shared->table->orig_nents > 1) {
+		for_each_sgtable_sg(shared->table, sg, i) {
+			put_unaligned_le64(sg_phys(sg), &sg_entry[i].phys);
+			put_unaligned_le32(sg->length, &sg_entry[i].size);
+		}
+		entry->offset_flags = cpu_to_le32(QSEE_SGLIST_64BIT | shared->offset);
+		entry->size = cpu_to_le32(shared->table->orig_nents);
+		return 0;
+	}
+
+	if (shared->table) {
+		phys = sg_phys(shared->table->sgl);
+		size = shared->table->sgl->length;
+	}
+	put_unaligned_le64(phys, request + shared->offset);
+	entry->offset_flags = cpu_to_le32(QSEE_SGLIST_CONTIGUOUS | QSEE_SGLIST_64BIT |
+					  shared->offset);
+	entry->size = cpu_to_le32(size);
+	return 0;
+}
 
 static long fingerprint_exchange(const struct fingerprint_session *session,
 				 const struct qcom_fingerprint_exchange *exchange,
@@ -506,15 +562,9 @@ static long fingerprint_exchange(const struct fingerprint_session *session,
 
 	sglist = (void *)(buffer + sgl_offset);
 	for (unsigned int i = 0; i < nr_shared; i++) {
-		if (shared[i].offset > exchange->request_size ||
-		    exchange->request_size - shared[i].offset < sizeof(u64)) {
-			ret = -EINVAL;
+		ret = qsee_shared_fill(&shared[i], buffer, exchange->request_size, &sglist[i]);
+		if (ret)
 			goto clear;
-		}
-		put_unaligned_le64(shared[i].phys, buffer + shared[i].offset);
-		sglist[i].offset_flags = cpu_to_le32(QSEE_SGLIST_CONTIGUOUS_64BIT |
-						     shared[i].offset);
-		sglist[i].size = cpu_to_le32(shared[i].size);
 	}
 
 	desc.args[0] = session->app_id;
@@ -540,7 +590,7 @@ static long fingerprint_exchange(const struct fingerprint_session *session,
 
 	dma_rmb();
 	for (unsigned int i = 0; i < nr_shared; i++)
-		put_unaligned_le64(0, buffer + shared[i].offset);
+		memset(buffer + shared[i].offset, 0, qsee_shared_len(&shared[i]));
 	if (copy_to_user(u64_to_user_ptr(exchange->request), buffer, exchange->request_size) ||
 	    copy_to_user(u64_to_user_ptr(exchange->response), buffer + response_offset,
 			 exchange->response_size))
@@ -719,6 +769,48 @@ free:
 	return ret;
 }
 
+/*
+ * QSEE must only get memory that came from widevine_allocate(), or a protected
+ * buffer for a media stream, which QSEE writes the decrypted stream to.
+ */
+static int widevine_get_buffer(const struct qcom_widevine_buffer *request,
+			       struct qsee_shared *shared)
+{
+	const struct widevine_buffer *buffer;
+	struct dma_buf *dmabuf;
+	struct file *file;
+	u32 vmid;
+
+	file = fget(request->fd);
+	if (!file)
+		return -EBADF;
+	if (file->f_op == &widevine_buffer_fops) {
+		buffer = file->private_data;
+		*shared = (struct qsee_shared) {
+			.file = file,
+			.phys = buffer->phys,
+			.size = QCOM_WIDEVINE_SHARED_SIZE,
+			.offset = request->offset,
+		};
+		return 0;
+	}
+	fput(file);
+
+	dmabuf = dma_buf_get(request->fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+	*shared = (struct qsee_shared) {
+		.file = dmabuf->file,
+		.table = qcom_secure_heap_get_table(dmabuf, &vmid),
+		.offset = request->offset,
+	};
+	if (!shared->table || vmid != QCOM_SCM_VMID_CP_BITSTREAM) {
+		dma_buf_put(dmabuf);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static long widevine_exchange_shared(const struct fingerprint_session *session,
 				     unsigned long arg)
 {
@@ -732,31 +824,12 @@ static long widevine_exchange_shared(const struct fingerprint_session *session,
 		return -EFAULT;
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(request.buffers); i++) {
-		const struct widevine_buffer *buffer;
-		struct file *file;
-
 		if (request.buffers[i].fd < 0)
 			continue;
-
-		file = fget(request.buffers[i].fd);
-		if (!file) {
-			ret = -EBADF;
+		ret = widevine_get_buffer(&request.buffers[i], &shared[nr]);
+		if (ret)
 			goto put;
-		}
-		/* QSEE must only get memory that came from widevine_allocate(). */
-		if (file->f_op != &widevine_buffer_fops) {
-			fput(file);
-			ret = -EINVAL;
-			goto put;
-		}
-
-		buffer = file->private_data;
-		shared[nr++] = (struct qsee_shared) {
-			.file = file,
-			.phys = buffer->phys,
-			.size = QCOM_WIDEVINE_SHARED_SIZE,
-			.offset = request.buffers[i].offset,
-		};
+		nr++;
 	}
 
 	memcpy(&exchange, &request.exchange, sizeof(exchange));
@@ -1222,3 +1295,5 @@ int qcom_scm_skeymast_init(struct device *dev)
 	fingerprint_register(dev);
 	return 0;
 }
+
+MODULE_IMPORT_NS("DMA_BUF");

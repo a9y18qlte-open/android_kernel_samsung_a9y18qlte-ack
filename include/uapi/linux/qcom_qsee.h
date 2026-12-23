@@ -19,8 +19,13 @@ struct qcom_widevine_exchange {
 #define QCOM_WIDEVINE_SHARED_SIZE (4U * 1024U * 1024U)
 #define QCOM_WIDEVINE_MAX_BUFFERS 4
 
+/*
+ * A buffer comes from QCOM_WIDEVINE_ALLOCATE or from the dma-heap
+ * qcom,cp-bitstream. The request takes the 64-bit address of a contiguous
+ * buffer, else a packed list of 64-bit addresses and 32-bit sizes.
+ */
 struct qcom_widevine_buffer {
-	__s32 fd;		/* from QCOM_WIDEVINE_ALLOCATE, negative if unused */
+	__s32 fd;		/* see below, negative if unused */
 	__u32 offset;		/* where the request takes the 64-bit address */
 };
 
