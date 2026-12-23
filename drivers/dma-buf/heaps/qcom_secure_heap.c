@@ -18,6 +18,7 @@
 #include <linux/iommu.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -142,15 +143,25 @@ static struct sg_table *secure_heap_map(struct dma_buf_attachment *attachment,
 					enum dma_data_direction direction)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(attachment->dev);
+	struct secure_buffer *buffer = attachment->dmabuf->priv;
 	struct secure_attachment *priv = attachment->priv;
 	struct sg_table *table = &priv->table;
 	struct scatterlist *sg;
+	u32 vmid;
 	int ret, i;
 
 	if (!domain)
 		return ERR_PTR(-EOPNOTSUPP);
 
 	if (domain->type & __IOMMU_DOMAIN_DMA_API) {
+		/*
+		 * Any stream but the ones for this kind of memory makes the
+		 * hypervisor reset the device.
+		 */
+		if (device_property_read_u32(attachment->dev, "qcom,secure-vmid", &vmid) ||
+		    vmid != buffer->heap->vmid)
+			return ERR_PTR(-EPERM);
+
 		ret = dma_map_sgtable(attachment->dev, table, direction,
 				      attachment->dma_map_attrs | DMA_ATTR_SKIP_CPU_SYNC);
 		if (ret)
