@@ -1511,7 +1511,7 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 	const struct ngd_reg_offset_data *data;
 	struct qcom_slim_ngd *ngd;
 	const struct of_device_id *match;
-	u32 id;
+	u32 id, hw_id;
 	int ret;
 
 	match = of_match_node(qcom_slim_ngd_dt_match, parent->of_node);
@@ -1548,8 +1548,15 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 			kfree(ngd);
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
+
+		/*
+		 * IDs 3 and 4 are the NGDs of the second hardware instance,
+		 * which has a register space of its own. The ID still selects
+		 * the instance in the QMI request.
+		 */
+		hw_id = (id - 1) % 2 + 1;
+		ngd->base = ctrl->base + hw_id * data->offset +
+					(hw_id - 1) * data->size;
 
 		return 0;
 	}
