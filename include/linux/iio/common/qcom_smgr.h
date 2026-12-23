@@ -44,17 +44,15 @@ struct qcom_smgr_sensor {
 	enum qcom_smgr_sensor_type type;
 
 	u8 data_type_count;
-	/*
-	 * Only SNS_SMGR_DATA_TYPE_PRIMARY is used at the moment, but we store
-	 * SNS_SMGR_DATA_TYPE_SECONDARY when available as well for future use.
-	 */
 	struct qcom_smgr_data_type_item *data_types;
 
-	struct iio_dev *iio_dev;
+	/* Devices fed by each data type, NULL when not in use */
+	struct iio_dev *iio_devs[SNS_SMGR_DATA_TYPE_COUNT];
 };
 
 struct qcom_smgr_iio_priv {
 	struct qcom_smgr_sensor *sensor;
+	enum qcom_smgr_data_type data_type;
 };
 
 extern const struct iio_buffer_setup_ops qcom_smgr_buffer_ops;

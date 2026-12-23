@@ -83,7 +83,7 @@ static int qcom_smgr_gyro_probe(struct platform_device *pdev)
 
 	priv = iio_priv(iio_dev);
 	priv->sensor = *(struct qcom_smgr_sensor **)pdev->dev.platform_data;
-	priv->sensor->iio_dev = iio_dev;
+	priv->sensor->iio_devs[SNS_SMGR_DATA_TYPE_PRIMARY] = iio_dev;
 
 	iio_dev->name = "qcom-smgr-gyro";
 	iio_dev->info = &qcom_smgr_iio_info;
@@ -114,7 +114,7 @@ static void qcom_smgr_gyro_remove(struct platform_device *pdev)
 {
 	struct qcom_smgr_sensor *sensor = platform_get_drvdata(pdev);
 
-	sensor->iio_dev = NULL;
+	sensor->iio_devs[SNS_SMGR_DATA_TYPE_PRIMARY] = NULL;
 }
 
 static const struct platform_device_id qcom_smgr_gyro_ids[] = {
