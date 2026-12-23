@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/anon_inodes.h>
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
+#include <linux/file.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/fs.h>
+#include <linux/io.h>
 #include <linux/kernel_read_file.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/pm_wakeup.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
@@ -20,6 +26,7 @@
 
 #define SKEYMAST_IMAGE_SIZE SZ_2M
 #define SKEYMAST_SGLIST_SIZE 32
+#define QSEE_SGLIST_CONTIGUOUS_64BIT (BIT(31) | BIT(30))
 #define QSEE_OWNER_OS 50
 #define QSEE_OWNER_APPS 48
 #define QSEE_APP_MGR 1
@@ -425,10 +432,27 @@ static int fingerprint_prepare_authhat(u8 *buffer,
 	return 0;
 }
 
-static long fingerprint_exchange(struct file *file, unsigned long arg)
+/* A buffer that QSEE reaches through an address inside the request. */
+struct qsee_shared {
+	struct file *file;	/* keeps the buffer allocated */
+	phys_addr_t phys;
+	u32 size;
+	u32 offset;		/* of the address in the request */
+};
+
+/* Entry of the table that tells QSEE where the request holds addresses. */
+struct qsee_sglist_entry {
+	__le32 offset_flags;
+	__le32 size;
+};
+static_assert(sizeof(struct qsee_sglist_entry) * QCOM_WIDEVINE_MAX_BUFFERS ==
+	      SKEYMAST_SGLIST_SIZE);
+
+static long fingerprint_exchange(const struct fingerprint_session *session,
+				 const struct qcom_fingerprint_exchange *exchange,
+				 struct qsee_shared *shared, unsigned int nr_shared)
 {
-	const struct fingerprint_session *session = file->private_data;
-	struct qcom_fingerprint_exchange exchange;
+	struct qsee_sglist_entry *sglist;
 	struct qcom_scm_desc desc = {
 		.owner = QSEE_OWNER_APPS,
 		.cmd = QSEE_APP_SEND_SGLIST,
@@ -443,18 +467,16 @@ static long fingerprint_exchange(struct file *file, unsigned long arg)
 
 	if (!session->app_id)
 		return -ENOTCONN;
-	if (copy_from_user(&exchange, (void __user *)arg, sizeof(exchange)))
-		return -EFAULT;
-	if (!exchange.request_size || !exchange.response_size ||
-	    exchange.request_size > QCOM_FINGERPRINT_BUFFER_SIZE ||
-	    exchange.response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
+	if (!exchange->request_size || !exchange->response_size ||
+	    exchange->request_size > QCOM_FINGERPRINT_BUFFER_SIZE ||
+	    exchange->response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
 		return -EINVAL;
 
-	response_offset = ALIGN(exchange.request_size, 64);
-	if (response_offset + exchange.response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
+	response_offset = ALIGN(exchange->request_size, 64);
+	if (response_offset + exchange->response_size > QCOM_FINGERPRINT_BUFFER_SIZE)
 		return -EINVAL;
 
-	sgl_offset = PAGE_ALIGN(response_offset + exchange.response_size);
+	sgl_offset = PAGE_ALIGN(response_offset + exchange->response_size);
 	size = sgl_offset + PAGE_SIZE;
 	buffer = qcom_tzmem_alloc(fingerprint_io_pool, size, GFP_KERNEL);
 	if (!buffer)
@@ -467,26 +489,39 @@ static long fingerprint_exchange(struct file *file, unsigned long arg)
 		goto clear;
 	}
 
-	if (copy_from_user(buffer, u64_to_user_ptr(exchange.request), exchange.request_size)) {
+	if (copy_from_user(buffer, u64_to_user_ptr(exchange->request), exchange->request_size)) {
 		ret = -EFAULT;
 		goto clear;
 	}
 
 	if (session->skeymast_authhat) {
-		ret = fingerprint_prepare_authhat(buffer, &exchange);
+		ret = fingerprint_prepare_authhat(buffer, exchange);
 		if (ret)
 			goto clear;
 	} else if (copy_from_user(buffer + response_offset,
-				  u64_to_user_ptr(exchange.response), exchange.response_size)) {
+				  u64_to_user_ptr(exchange->response), exchange->response_size)) {
 		ret = -EFAULT;
 		goto clear;
 	}
 
+	sglist = (void *)(buffer + sgl_offset);
+	for (unsigned int i = 0; i < nr_shared; i++) {
+		if (shared[i].offset > exchange->request_size ||
+		    exchange->request_size - shared[i].offset < sizeof(u64)) {
+			ret = -EINVAL;
+			goto clear;
+		}
+		put_unaligned_le64(shared[i].phys, buffer + shared[i].offset);
+		sglist[i].offset_flags = cpu_to_le32(QSEE_SGLIST_CONTIGUOUS_64BIT |
+						     shared[i].offset);
+		sglist[i].size = cpu_to_le32(shared[i].size);
+	}
+
 	desc.args[0] = session->app_id;
 	desc.args[1] = phys;
-	desc.args[2] = exchange.request_size;
+	desc.args[2] = exchange->request_size;
 	desc.args[3] = phys + response_offset;
-	desc.args[4] = exchange.response_size;
+	desc.args[4] = exchange->response_size;
 	desc.args[5] = phys + sgl_offset;
 	desc.args[6] = SKEYMAST_SGLIST_SIZE;
 	dma_wmb();
@@ -495,15 +530,20 @@ static long fingerprint_exchange(struct file *file, unsigned long arg)
 	if (ret == -EINPROGRESS) {
 		stopped_on_listener = true;
 		retain_and_null_ptr(buffer);
+		/* QSEE may still use the shared buffers: never free them. */
+		for (unsigned int i = 0; i < nr_shared; i++)
+			get_file(shared[i].file);
 		return ret;
 	}
 	if (ret)
 		goto clear;
 
 	dma_rmb();
-	if (copy_to_user(u64_to_user_ptr(exchange.request), buffer, exchange.request_size) ||
-	    copy_to_user(u64_to_user_ptr(exchange.response), buffer + response_offset,
-			 exchange.response_size))
+	for (unsigned int i = 0; i < nr_shared; i++)
+		put_unaligned_le64(0, buffer + shared[i].offset);
+	if (copy_to_user(u64_to_user_ptr(exchange->request), buffer, exchange->request_size) ||
+	    copy_to_user(u64_to_user_ptr(exchange->response), buffer + response_offset,
+			 exchange->response_size))
 		ret = -EFAULT;
 
 clear:
@@ -513,6 +553,7 @@ clear:
 
 static long fingerprint_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct qcom_fingerprint_exchange exchange;
 	int ret;
 
 	if (mutex_lock_interruptible(&skeymast_lock))
@@ -528,7 +569,10 @@ static long fingerprint_ioctl(struct file *file, unsigned int cmd, unsigned long
 		ret = fingerprint_start(file, arg);
 		break;
 	case QCOM_FINGERPRINT_EXCHANGE:
-		ret = fingerprint_exchange(file, arg);
+		if (copy_from_user(&exchange, (void __user *)arg, sizeof(exchange)))
+			ret = -EFAULT;
+		else
+			ret = fingerprint_exchange(file->private_data, &exchange, NULL, 0);
 		break;
 	default:
 		ret = -ENOTTY;
@@ -587,10 +631,150 @@ static_assert(sizeof(struct qcom_widevine_exchange) ==
 	      sizeof(struct qcom_fingerprint_exchange));
 static_assert(QCOM_WIDEVINE_BUFFER_SIZE == QCOM_FINGERPRINT_BUFFER_SIZE);
 
+/*
+ * Media data does not fit in a request. It goes through buffers from the
+ * memory that is reserved for QSEE, which the kernel never uses for anything
+ * else and never maps cached.
+ */
+struct widevine_buffer {
+	phys_addr_t phys;
+	unsigned int slot;
+};
+
+#define WIDEVINE_MAX_SLOTS 4
+
+static DECLARE_BITMAP(widevine_slots, WIDEVINE_MAX_SLOTS);
+
+static int widevine_buffer_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	const struct widevine_buffer *buffer = file->private_data;
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	vm_flags_set(vma, VM_DONTDUMP);
+	return vm_iomap_memory(vma, buffer->phys, QCOM_WIDEVINE_SHARED_SIZE);
+}
+
+static int widevine_buffer_release(struct inode *inode, struct file *file)
+{
+	struct widevine_buffer *buffer = file->private_data;
+
+	clear_bit_unlock(buffer->slot, widevine_slots);
+	kfree(buffer);
+	return 0;
+}
+
+static const struct file_operations widevine_buffer_fops = {
+	.owner = THIS_MODULE,
+	.mmap = widevine_buffer_mmap,
+	.release = widevine_buffer_release,
+};
+
+static int widevine_allocate(void)
+{
+	struct device_node *np = of_find_node_by_name(NULL, "qseecom-region");
+	const struct reserved_mem *region = np ? of_reserved_mem_lookup(np) : NULL;
+	struct widevine_buffer *buffer;
+	unsigned int slot, slots;
+	void *memory;
+	int ret;
+
+	of_node_put(np);
+	if (!region)
+		return -ENODEV;
+
+	slots = min_t(u64, div_u64(region->size, QCOM_WIDEVINE_SHARED_SIZE),
+		      WIDEVINE_MAX_SLOTS);
+	buffer = kzalloc(sizeof(*buffer), GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+
+	do {
+		slot = find_first_zero_bit(widevine_slots, slots);
+		if (slot >= slots) {
+			ret = -EBUSY;
+			goto free;
+		}
+	} while (test_and_set_bit_lock(slot, widevine_slots));
+
+	buffer->slot = slot;
+	buffer->phys = region->base + slot * QCOM_WIDEVINE_SHARED_SIZE;
+
+	/* The last user may have left media data behind. */
+	memory = memremap(buffer->phys, QCOM_WIDEVINE_SHARED_SIZE, MEMREMAP_WC);
+	if (!memory) {
+		ret = -ENOMEM;
+		goto release;
+	}
+	memset(memory, 0, QCOM_WIDEVINE_SHARED_SIZE);
+	memunmap(memory);
+
+	ret = anon_inode_getfd("[qcom_widevine]", &widevine_buffer_fops, buffer,
+			       O_RDWR | O_CLOEXEC);
+	if (ret >= 0)
+		return ret;
+release:
+	clear_bit_unlock(slot, widevine_slots);
+free:
+	kfree(buffer);
+	return ret;
+}
+
+static long widevine_exchange_shared(const struct fingerprint_session *session,
+				     unsigned long arg)
+{
+	struct qcom_widevine_shared_exchange request;
+	struct qcom_fingerprint_exchange exchange;
+	struct qsee_shared shared[QCOM_WIDEVINE_MAX_BUFFERS];
+	unsigned int nr = 0;
+	long ret;
+
+	if (copy_from_user(&request, (void __user *)arg, sizeof(request)))
+		return -EFAULT;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(request.buffers); i++) {
+		const struct widevine_buffer *buffer;
+		struct file *file;
+
+		if (request.buffers[i].fd < 0)
+			continue;
+
+		file = fget(request.buffers[i].fd);
+		if (!file) {
+			ret = -EBADF;
+			goto put;
+		}
+		/* QSEE must only get memory that came from widevine_allocate(). */
+		if (file->f_op != &widevine_buffer_fops) {
+			fput(file);
+			ret = -EINVAL;
+			goto put;
+		}
+
+		buffer = file->private_data;
+		shared[nr++] = (struct qsee_shared) {
+			.file = file,
+			.phys = buffer->phys,
+			.size = QCOM_WIDEVINE_SHARED_SIZE,
+			.offset = request.buffers[i].offset,
+		};
+	}
+
+	memcpy(&exchange, &request.exchange, sizeof(exchange));
+	ret = fingerprint_exchange(session, &exchange, shared, nr);
+put:
+	while (nr)
+		fput(shared[--nr].file);
+	return ret;
+}
+
 static long widevine_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct fingerprint_session *session = file->private_data;
+	struct qcom_fingerprint_exchange exchange;
 	int ret;
+
+	if (cmd == QCOM_WIDEVINE_ALLOCATE)
+		return widevine_allocate();
 
 	if (mutex_lock_interruptible(&skeymast_lock))
 		return -ERESTARTSYS;
@@ -610,7 +794,13 @@ static long widevine_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		ret = qsee_start_app(session, "widevine", &widevine_id, &widevine_users);
 		break;
 	case QCOM_WIDEVINE_EXCHANGE:
-		ret = fingerprint_exchange(file, arg);
+		if (copy_from_user(&exchange, (void __user *)arg, sizeof(exchange)))
+			ret = -EFAULT;
+		else
+			ret = fingerprint_exchange(session, &exchange, NULL, 0);
+		break;
+	case QCOM_WIDEVINE_EXCHANGE_SHARED:
+		ret = widevine_exchange_shared(session, arg);
 		break;
 	default:
 		ret = -ENOTTY;
@@ -754,7 +944,10 @@ static int qsee_listener_register(struct file *file, void __user *arg)
 		goto unlock;
 	}
 
-	listener->buffer = qcom_tzmem_alloc(listener_pool, listener->size, GFP_KERNEL);
+	/* Kept for the next owner: the pool could be too fragmented by then. */
+	if (!listener->buffer)
+		listener->buffer = qcom_tzmem_alloc(listener_pool, listener->size,
+						    GFP_KERNEL);
 	if (!listener->buffer) {
 		ret = -ENOMEM;
 		goto unlock;
@@ -764,7 +957,7 @@ static int qsee_listener_register(struct file *file, void __user *arg)
 	phys = qcom_tzmem_to_phys(listener->buffer);
 	if (!phys || phys + listener->size - 1 > U32_MAX) {
 		ret = -EFAULT;
-		goto free;
+		goto unlock;
 	}
 
 	desc.args[0] = listener->id;
@@ -773,7 +966,7 @@ static int qsee_listener_register(struct file *file, void __user *arg)
 	dma_wmb();
 	ret = qcom_scm_skeymast_call(&desc, NULL);
 	if (ret)
-		goto free;
+		goto unlock;
 
 	mutex_lock(&listener->lock);
 	listener->state = QSEE_LISTENER_IDLE;
@@ -781,11 +974,6 @@ static int qsee_listener_register(struct file *file, void __user *arg)
 	mutex_unlock(&listener->lock);
 	listener->claimed = true;
 	smp_store_release(&file->private_data, listener);
-	goto unlock;
-
-free:
-	qcom_tzmem_free(listener->buffer);
-	listener->buffer = NULL;
 unlock:
 	mutex_unlock(&skeymast_lock);
 	return ret;
@@ -894,15 +1082,12 @@ static int qsee_listener_release(struct inode *inode, struct file *file)
 	mutex_lock(&skeymast_lock);
 	desc.args[0] = listener->id;
 	ret = stopped_on_listener ? -EOPNOTSUPP : qcom_scm_skeymast_call(&desc, NULL);
-	if (ret) {
-		/* QSEE may still use the buffer: leave it and the listener claimed. */
+	if (ret)
+		/* QSEE may still use the buffer: leave the listener claimed. */
 		pr_err("qcom_qsee: failed to remove listener %#x: %d\n",
 		       listener->id, ret);
-	} else {
-		qcom_tzmem_free(listener->buffer);
-		listener->buffer = NULL;
+	else
 		listener->claimed = false;
-	}
 	mutex_unlock(&skeymast_lock);
 
 	return 0;

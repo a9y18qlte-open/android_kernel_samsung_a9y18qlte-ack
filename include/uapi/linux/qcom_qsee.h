@@ -15,9 +15,26 @@ struct qcom_widevine_exchange {
 	__u32 response_size;
 };
 
+/* Every buffer from QCOM_WIDEVINE_ALLOCATE has this size. */
+#define QCOM_WIDEVINE_SHARED_SIZE (4U * 1024U * 1024U)
+#define QCOM_WIDEVINE_MAX_BUFFERS 4
+
+struct qcom_widevine_buffer {
+	__s32 fd;		/* from QCOM_WIDEVINE_ALLOCATE, negative if unused */
+	__u32 offset;		/* where the request takes the 64-bit address */
+};
+
+struct qcom_widevine_shared_exchange {
+	struct qcom_widevine_exchange exchange;
+	struct qcom_widevine_buffer buffers[QCOM_WIDEVINE_MAX_BUFFERS];
+};
+
 /* /dev/qcom_widevine */
 #define QCOM_WIDEVINE_START _IO('w', 0)
 #define QCOM_WIDEVINE_EXCHANGE _IOW('w', 1, struct qcom_widevine_exchange)
+#define QCOM_WIDEVINE_EXCHANGE_SHARED _IOW('w', 2, struct qcom_widevine_shared_exchange)
+/* Returns a file descriptor to map and to use in the exchange above. */
+#define QCOM_WIDEVINE_ALLOCATE _IO('w', 3)
 
 struct qcom_qsee_listener {
 	__u32 id;
