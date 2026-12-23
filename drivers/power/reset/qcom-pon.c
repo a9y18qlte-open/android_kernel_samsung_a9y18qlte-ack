@@ -43,6 +43,10 @@ struct qcom_pon {
 
 static int qcom_pon_restart_prio = SYS_OFF_PRIO_HIGH;
 
+static bool panic_recovery;
+module_param(panic_recovery, bool, 0644);
+MODULE_PARM_DESC(panic_recovery, "Restart into recovery after a kernel panic");
+
 #define SEC_PON_NORMALBOOT		0x14
 #define SEC_PON_KERNEL_PANIC		0x1c
 #define SEC_RR_NORMAL			0x00000000
@@ -99,7 +103,10 @@ static void qcom_pon_sec_reason(struct qcom_pon *pon, const char *cmd)
 	u8 reason = SEC_PON_NORMALBOOT;
 	size_t i;
 
-	if (panic) {
+	if (panic && panic_recovery) {
+		reason = pon->recovery_magic;
+		rr = SEC_RR_RECOVERY;
+	} else if (panic) {
 		reason = SEC_PON_KERNEL_PANIC;
 		rr = SEC_RR_NORMAL;
 	} else if (!cmd || !*cmd) {
