@@ -376,6 +376,8 @@ enum arm_smmu_domain_stage {
 	ARM_SMMU_DOMAIN_NESTED,
 };
 
+struct qcom_smmu_secure_pool;
+
 struct arm_smmu_domain {
 	struct arm_smmu_device		*smmu;
 	struct io_pgtable_ops		*pgtbl_ops;
@@ -385,6 +387,8 @@ struct arm_smmu_domain {
 	enum arm_smmu_domain_stage	stage;
 	struct mutex			init_mutex; /* Protects smmu pointer */
 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+	u32				secure_vmid; /* Qualcomm content protection VM */
+	struct qcom_smmu_secure_pool	*secure_pool;
 	struct iommu_domain		domain;
 };
 

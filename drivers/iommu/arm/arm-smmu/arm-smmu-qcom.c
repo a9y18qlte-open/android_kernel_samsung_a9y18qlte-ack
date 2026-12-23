@@ -9,7 +9,11 @@
 #include <linux/of_device.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/platform_device.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include "arm-smmu.h"
 #include "arm-smmu-qcom.h"
@@ -436,6 +440,220 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ }
 };
 
+/*
+ * Page tables of protected media
+ *
+ * A context bank that the hardware uses for protected media walks its page
+ * tables as a content protection VM, so that VM needs to read them. The
+ * assignment sleeps but a mapping may not, so take tables from a pool of pages
+ * that are already assigned, and refill it in the background.
+ */
+#define SECURE_POOL_CHUNK_ORDER 4
+#define SECURE_POOL_CHUNK_PAGES (1 << SECURE_POOL_CHUNK_ORDER)
+#define SECURE_POOL_LOW_PAGES 32
+
+struct qcom_smmu_secure_chunk {
+	struct list_head list;
+	struct page *pages;
+};
+
+struct qcom_smmu_secure_pool {
+	struct device *dev;
+	u32 vmid;
+	spinlock_t lock;		/* protects the members below */
+	struct list_head free;		/* links are inside the free pages */
+	struct list_head chunks;
+	unsigned int nr_free;
+	unsigned int nr_used;
+	struct work_struct grow_work;
+};
+
+static int qcom_smmu_secure_pool_grow(struct qcom_smmu_secure_pool *pool)
+{
+	const struct qcom_scm_vmperm perms[] = {
+		{ .vmid = QCOM_SCM_VMID_HLOS, .perm = QCOM_SCM_PERM_RW },
+		{ .vmid = pool->vmid, .perm = QCOM_SCM_PERM_READ },
+	};
+	u64 owner = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	struct qcom_smmu_secure_chunk *chunk;
+	unsigned long flags;
+	int ret;
+
+	chunk = kzalloc_obj(*chunk);
+	if (!chunk)
+		return -ENOMEM;
+
+	chunk->pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, SECURE_POOL_CHUNK_ORDER);
+	if (!chunk->pages) {
+		kfree(chunk);
+		return -ENOMEM;
+	}
+
+	ret = qcom_scm_assign_mem(page_to_phys(chunk->pages),
+				  PAGE_SIZE << SECURE_POOL_CHUNK_ORDER, &owner,
+				  perms, ARRAY_SIZE(perms));
+	if (ret) {
+		/* The state of the pages is unknown, so never use them again. */
+		dev_err(pool->dev, "failed to assign page tables to VM %u: %d\n",
+			pool->vmid, ret);
+		kfree(chunk);
+		return ret;
+	}
+
+	spin_lock_irqsave(&pool->lock, flags);
+	list_add(&chunk->list, &pool->chunks);
+	for (unsigned int i = 0; i < SECURE_POOL_CHUNK_PAGES; i++)
+		list_add_tail(page_address(chunk->pages + i), &pool->free);
+	pool->nr_free += SECURE_POOL_CHUNK_PAGES;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	return 0;
+}
+
+static void qcom_smmu_secure_pool_work(struct work_struct *work)
+{
+	struct qcom_smmu_secure_pool *pool =
+		container_of(work, struct qcom_smmu_secure_pool, grow_work);
+
+	while (READ_ONCE(pool->nr_free) < SECURE_POOL_LOW_PAGES)
+		if (qcom_smmu_secure_pool_grow(pool))
+			break;
+}
+
+static void qcom_smmu_secure_pool_destroy(struct qcom_smmu_secure_pool *pool)
+{
+	const struct qcom_scm_vmperm perm = {
+		.vmid = QCOM_SCM_VMID_HLOS,
+		.perm = QCOM_SCM_PERM_RWX,
+	};
+	struct qcom_smmu_secure_chunk *chunk, *next;
+
+	cancel_work_sync(&pool->grow_work);
+
+	list_for_each_entry_safe(chunk, next, &pool->chunks, list) {
+		u64 owner = BIT_ULL(QCOM_SCM_VMID_HLOS) | BIT_ULL(pool->vmid);
+
+		if (qcom_scm_assign_mem(page_to_phys(chunk->pages),
+					PAGE_SIZE << SECURE_POOL_CHUNK_ORDER,
+					&owner, &perm, 1))
+			dev_err(pool->dev, "leaking page tables of VM %u\n", pool->vmid);
+		else
+			__free_pages(chunk->pages, SECURE_POOL_CHUNK_ORDER);
+		kfree(chunk);
+	}
+	kfree(pool);
+}
+
+static struct qcom_smmu_secure_pool *
+qcom_smmu_secure_pool_create(struct arm_smmu_domain *smmu_domain)
+{
+	struct qcom_smmu_secure_pool *pool;
+
+	pool = kzalloc_obj(*pool);
+	if (!pool)
+		return NULL;
+
+	pool->dev = smmu_domain->smmu->dev;
+	pool->vmid = smmu_domain->secure_vmid;
+	spin_lock_init(&pool->lock);
+	INIT_LIST_HEAD(&pool->free);
+	INIT_LIST_HEAD(&pool->chunks);
+	INIT_WORK(&pool->grow_work, qcom_smmu_secure_pool_work);
+	qcom_smmu_secure_pool_work(&pool->grow_work);
+
+	if (!pool->nr_free) {
+		qcom_smmu_secure_pool_destroy(pool);
+		return NULL;
+	}
+
+	return pool;
+}
+
+static void *qcom_smmu_secure_alloc(void *cookie, size_t size, gfp_t gfp)
+{
+	struct arm_smmu_domain *smmu_domain = cookie;
+	struct qcom_smmu_secure_pool *pool = smmu_domain->secure_pool;
+	struct list_head *table;
+	unsigned long flags;
+	bool low;
+
+	if (size > PAGE_SIZE)
+		return NULL;
+
+	/* The first table is the top level, from a context that can sleep. */
+	if (!pool) {
+		if (!gfpflags_allow_blocking(gfp))
+			return NULL;
+		pool = qcom_smmu_secure_pool_create(smmu_domain);
+		if (!pool)
+			return NULL;
+		smmu_domain->secure_pool = pool;
+	}
+
+	spin_lock_irqsave(&pool->lock, flags);
+	table = pool->free.next;
+	if (list_empty(&pool->free)) {
+		table = NULL;
+	} else {
+		list_del(table);
+		pool->nr_free--;
+		pool->nr_used++;
+	}
+	low = pool->nr_free < SECURE_POOL_LOW_PAGES;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	if (low)
+		schedule_work(&pool->grow_work);
+	if (table)
+		memset(table, 0, PAGE_SIZE);
+
+	return table;
+}
+
+static void qcom_smmu_secure_free(void *cookie, void *pages, size_t size)
+{
+	struct arm_smmu_domain *smmu_domain = cookie;
+	struct qcom_smmu_secure_pool *pool = smmu_domain->secure_pool;
+	unsigned long flags;
+	bool last;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	list_add(pages, &pool->free);
+	pool->nr_free++;
+	last = !--pool->nr_used;
+	spin_unlock_irqrestore(&pool->lock, flags);
+
+	/* The top level goes last, when the domain is freed. */
+	if (last) {
+		smmu_domain->secure_pool = NULL;
+		qcom_smmu_secure_pool_destroy(pool);
+	}
+}
+
+static int qcom_smmu_init_secure_context(struct arm_smmu_domain *smmu_domain,
+					 struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
+{
+	u32 vmid;
+
+	if (of_property_read_u32(dev->of_node, "qcom,secure-vmid", &vmid))
+		return 0;
+
+	switch (vmid) {
+	case QCOM_SCM_VMID_CP_BITSTREAM:
+	case QCOM_SCM_VMID_CP_PIXEL:
+	case QCOM_SCM_VMID_CP_NON_PIXEL:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	smmu_domain->secure_vmid = vmid;
+	pgtbl_cfg->alloc = qcom_smmu_secure_alloc;
+	pgtbl_cfg->free = qcom_smmu_secure_free;
+
+	return 0;
+}
+
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
 {
@@ -451,7 +669,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
-	return 0;
+	return qcom_smmu_init_secure_context(smmu_domain, pgtbl_cfg, dev);
 }
 
 static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
