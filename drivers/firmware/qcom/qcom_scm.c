@@ -112,6 +112,7 @@ enum qcom_scm_qseecom_tz_owner {
 enum qcom_scm_qseecom_tz_svc {
 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
 	QSEECOM_TZ_SVC_APP_MGR			= 1,
+	QSEECOM_TZ_SVC_LISTENER			= 2,
 	QSEECOM_TZ_SVC_INFO			= 6,
 };
 
@@ -119,6 +120,10 @@ enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
 	QSEECOM_TZ_CMD_APP_REGION_NOTIFY		= 5,
+};
+
+enum qcom_scm_qseecom_tz_cmd_listener {
+	QSEECOM_TZ_CMD_LISTENER_RESPOND		= 5,
 };
 
 enum qcom_scm_qseecom_tz_cmd_info {
@@ -2416,13 +2421,56 @@ static int qcom_scm_qseecom_register_app_region(struct device *dev)
 }
 
 #ifdef CONFIG_QCOM_QSEECOM_SKEYMAST
-int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id)
+/*
+ * QSEE suspends a call while it waits for a listener, and accepts no other
+ * call until that request is answered. Always answer it: with a failure if
+ * the listener may not or cannot serve this call.
+ */
+static int qcom_scm_qsee_answer_listeners(struct qcom_scm_qseecom_resp *res,
+					  bool serve)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
+
+	while (!ret && res->result == QSEECOM_RESULT_INCOMPLETE) {
+		struct qcom_scm_desc desc = {
+			.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+			.svc = QSEECOM_TZ_SVC_LISTENER,
+			.cmd = QSEECOM_TZ_CMD_LISTENER_RESPOND,
+			.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_VAL, QCOM_SCM_VAL,
+						 QCOM_SCM_RW, QCOM_SCM_VAL),
+			.args[0] = res->data,
+			.args[1] = QSEECOM_RESULT_FAILURE,
+			.args[2] = qcom_qsee_listener_table(),
+			.args[3] = QCOM_QSEE_LISTENER_TABLE_SIZE,
+			.allow_positive_status = true,
+		};
+
+		if (serve && qcom_qsee_serve_listener(res->data))
+			desc.args[1] = QSEECOM_RESULT_SUCCESS;
+		else
+			dev_warn_ratelimited(__scm->dev,
+					     "qseecom: refused listener %#llx\n",
+					     res->data);
+
+		memset(res, 0, sizeof(*res));
+		ret = __qcom_scm_qseecom_call(&desc, res);
+	}
+
+	return ret;
+}
+
+static int __qcom_scm_qsee_call(const struct qcom_scm_desc *desc, u32 *app_id,
+				bool serve)
 {
 	struct qcom_scm_qseecom_resp res = {};
 	int ret;
 
 	mutex_lock(&qcom_scm_qseecom_call_lock);
 	ret = __qcom_scm_qseecom_call(desc, &res);
+	if (!ret)
+		ret = qcom_scm_qsee_answer_listeners(&res, serve);
 	mutex_unlock(&qcom_scm_qseecom_call_lock);
 	if (ret)
 		return ret;
@@ -2446,6 +2494,16 @@ int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id)
 	}
 
 	return 0;
+}
+
+int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id)
+{
+	return __qcom_scm_qsee_call(desc, app_id, false);
+}
+
+int qcom_scm_qsee_call_listeners(const struct qcom_scm_desc *desc, u32 *app_id)
+{
+	return __qcom_scm_qsee_call(desc, app_id, true);
 }
 #endif
 

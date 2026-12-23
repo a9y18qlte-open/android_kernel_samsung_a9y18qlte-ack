@@ -6,11 +6,14 @@
 #include <linux/kernel_read_file.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
+#include <linux/wait.h>
 #include <uapi/linux/qcom_fingerprint.h>
+#include <uapi/linux/qcom_qsee.h>
 #include <uapi/linux/qcom_skeymast.h>
 
 #include "qcom_scm.h"
@@ -20,6 +23,9 @@
 #define QSEE_OWNER_OS 50
 #define QSEE_OWNER_APPS 48
 #define QSEE_APP_MGR 1
+#define QSEE_LISTENER_MGR 2
+#define QSEE_LISTENER_DEREGISTER 2
+#define QSEE_LISTENER_REGISTER 6
 #define QSEE_APP_START 1
 #define QSEE_APP_SHUTDOWN 2
 #define QSEE_LOAD_COMMON 7
@@ -36,12 +42,15 @@ static u32 fingerprint_authhat_id;
 static unsigned int fingerprint_dualfp_users;
 static unsigned int fingerprint_authhat_users;
 static bool fingerprint_common_loaded;
+static u32 widevine_id;
+static unsigned int widevine_users;
 
 struct fingerprint_session {
 	u32 app_id;
 	u32 *loaded_id;
 	unsigned int *users;
 	bool skeymast_authhat;
+	bool listeners;
 };
 static bool common_loaded;
 static bool stopped_on_listener;
@@ -61,7 +70,15 @@ static ssize_t skeymast_read_firmware(const char *path, void *dest, size_t room)
 	return size;
 }
 
-static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id, bool is_64_bit)
+/* Only calls for apps that may use the listeners get them. */
+static int qsee_call(const struct qcom_scm_desc *desc, u32 *app_id, bool listeners)
+{
+	return listeners ? qcom_scm_qsee_call_listeners(desc, app_id) :
+			   qcom_scm_skeymast_call(desc, app_id);
+}
+
+static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id,
+				bool is_64_bit, bool listeners)
 {
 	struct qcom_scm_desc desc = {
 		.owner = QSEE_OWNER_OS,
@@ -139,7 +156,7 @@ static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id, bool
 	desc.args[1] = used;
 	desc.args[2] = phys;
 	dma_wmb();
-	ret = qcom_scm_skeymast_call(&desc, app_id);
+	ret = qsee_call(&desc, app_id, listeners);
 	if (ret == -EINPROGRESS) {
 		stopped_on_listener = true;
 		retain_and_null_ptr(image);
@@ -150,7 +167,7 @@ static int qsee_load_signed_app(const char *name, u32 command, u32 *app_id, bool
 
 static int skeymast_load(const char *name, u32 command, u32 *app_id)
 {
-	return qsee_load_signed_app(name, command, app_id, false);
+	return qsee_load_signed_app(name, command, app_id, false, false);
 }
 
 static int skeymast_start(void)
@@ -292,6 +309,32 @@ static struct miscdevice skeymast_misc = {
 	.mode = 0600,
 };
 
+static int qsee_start_app(struct fingerprint_session *session, const char *name,
+			  u32 *app_id, unsigned int *users)
+{
+	int ret;
+
+	if (!fingerprint_common_loaded) {
+		ret = qsee_load_signed_app("cmnlib64", QSEE_LOAD_COMMON, NULL, true, false);
+		if (ret)
+			return ret;
+		fingerprint_common_loaded = true;
+	}
+
+	if (!*app_id) {
+		ret = qsee_load_signed_app(name, QSEE_APP_START, app_id, true,
+					   session->listeners);
+		if (ret)
+			return ret;
+	}
+
+	session->app_id = *app_id;
+	session->loaded_id = app_id;
+	session->users = users;
+	(*users)++;
+	return 0;
+}
+
 static int fingerprint_start(struct file *file, unsigned long arg)
 {
 	struct fingerprint_session *session = file->private_data;
@@ -327,24 +370,7 @@ static int fingerprint_start(struct file *file, unsigned long arg)
 		return -ENOENT;
 	}
 
-	if (!fingerprint_common_loaded) {
-		ret = qsee_load_signed_app("cmnlib64", QSEE_LOAD_COMMON, NULL, true);
-		if (ret)
-			return ret;
-		fingerprint_common_loaded = true;
-	}
-
-	if (!*app_id) {
-		ret = qsee_load_signed_app(name, QSEE_APP_START, app_id, true);
-		if (ret)
-			return ret;
-	}
-
-	session->app_id = *app_id;
-	session->loaded_id = app_id;
-	session->users = users;
-	(*users)++;
-	return 0;
+	return qsee_start_app(session, name, app_id, users);
 }
 
 static void fingerprint_stop(struct fingerprint_session *session)
@@ -362,7 +388,7 @@ static void fingerprint_stop(struct fingerprint_session *session)
 		return;
 
 	desc.args[0] = *session->loaded_id;
-	ret = qcom_scm_skeymast_call(&desc, NULL);
+	ret = qsee_call(&desc, NULL, session->listeners);
 	if (ret == -EINPROGRESS)
 		stopped_on_listener = true;
 	if (ret)
@@ -464,7 +490,7 @@ static long fingerprint_exchange(struct file *file, unsigned long arg)
 	desc.args[5] = phys + sgl_offset;
 	desc.args[6] = SKEYMAST_SGLIST_SIZE;
 	dma_wmb();
-	ret = qcom_scm_skeymast_call(&desc, NULL);
+	ret = qsee_call(&desc, NULL, session->listeners);
 
 	if (ret == -EINPROGRESS) {
 		stopped_on_listener = true;
@@ -553,6 +579,390 @@ static struct miscdevice fingerprint_misc = {
 	.mode = 0600,
 };
 
+/*
+ * Widevine. The app takes the same exchanges as the fingerprint apps, and is
+ * the only one whose calls may use the listeners below.
+ */
+static_assert(sizeof(struct qcom_widevine_exchange) ==
+	      sizeof(struct qcom_fingerprint_exchange));
+static_assert(QCOM_WIDEVINE_BUFFER_SIZE == QCOM_FINGERPRINT_BUFFER_SIZE);
+
+static long widevine_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct fingerprint_session *session = file->private_data;
+	int ret;
+
+	if (mutex_lock_interruptible(&skeymast_lock))
+		return -ERESTARTSYS;
+
+	if (stopped_on_listener) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	switch (cmd) {
+	case QCOM_WIDEVINE_START:
+		if (session->app_id) {
+			ret = -EALREADY;
+			break;
+		}
+		session->listeners = true;
+		ret = qsee_start_app(session, "widevine", &widevine_id, &widevine_users);
+		break;
+	case QCOM_WIDEVINE_EXCHANGE:
+		ret = fingerprint_exchange(file, arg);
+		break;
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+out:
+	mutex_unlock(&skeymast_lock);
+	return ret;
+}
+
+static const struct file_operations widevine_fops = {
+	.owner = THIS_MODULE,
+	.open = fingerprint_open,
+	.release = fingerprint_release,
+	.unlocked_ioctl = widevine_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice widevine_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "qcom_widevine",
+	.fops = &widevine_fops,
+	.mode = 0600,
+};
+
+/*
+ * Listeners: QSEE apps ask a userspace service to read and write their sealed
+ * files. A request arrives while the caller of the app holds the QSEE call
+ * lock, so the paths that receive and answer it must not take that lock.
+ */
+#define QSEE_LISTENER_TIMEOUT (10 * HZ)
+
+enum qsee_listener_state {
+	QSEE_LISTENER_IDLE,
+	QSEE_LISTENER_REQUESTED,
+	QSEE_LISTENER_RECEIVED,
+	QSEE_LISTENER_ANSWERED,
+};
+
+struct qsee_listener {
+	const u32 id;
+	const u32 size;
+	void *buffer;
+	bool claimed;		/* an open file owns this listener */
+	bool online;		/* registered, and the owner still exists */
+	enum qsee_listener_state state;
+	struct mutex lock;	/* state, online and buffer contents */
+	wait_queue_head_t wait;
+};
+
+static struct qsee_listener qsee_listeners[] = {
+	{ .id = 0x000a, .size = 0x5000 },	/* files */
+	{ .id = 0x7000, .size = 0x7e000 },	/* GlobalPlatform objects */
+};
+
+static struct qcom_tzmem_pool *listener_pool;
+static void *listener_table;
+static struct wakeup_source *listener_ws;
+
+phys_addr_t qcom_qsee_listener_table(void)
+{
+	return qcom_tzmem_to_phys(listener_table);
+}
+
+static struct qsee_listener *qsee_find_listener(u64 id)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(qsee_listeners); i++)
+		if (qsee_listeners[i].id == id)
+			return &qsee_listeners[i];
+
+	return NULL;
+}
+
+/* Called with the QSEE call lock held. */
+bool qcom_qsee_serve_listener(u64 id)
+{
+	struct qsee_listener *listener = qsee_find_listener(id);
+	bool answered;
+
+	if (!listener)
+		return false;
+
+	mutex_lock(&listener->lock);
+	if (!listener->online) {
+		mutex_unlock(&listener->lock);
+		return false;
+	}
+	/* Read the request only after QSEE has returned it. */
+	dma_rmb();
+	listener->state = QSEE_LISTENER_REQUESTED;
+	mutex_unlock(&listener->lock);
+
+	/* Suspend would freeze the service before it can answer. */
+	__pm_stay_awake(listener_ws);
+	wake_up_all(&listener->wait);
+	wait_event_timeout(listener->wait,
+			   READ_ONCE(listener->state) == QSEE_LISTENER_ANSWERED ||
+			   !READ_ONCE(listener->online), QSEE_LISTENER_TIMEOUT);
+	__pm_relax(listener_ws);
+
+	mutex_lock(&listener->lock);
+	answered = listener->state == QSEE_LISTENER_ANSWERED;
+	listener->state = QSEE_LISTENER_IDLE;
+	mutex_unlock(&listener->lock);
+	/* The answer must reach memory before QSEE is told about it. */
+	dma_wmb();
+
+	return answered;
+}
+
+static int qsee_listener_register(struct file *file, void __user *arg)
+{
+	struct qcom_qsee_listener request;
+	struct qsee_listener *listener;
+	struct qcom_scm_desc desc = {
+		.owner = QSEE_OWNER_OS,
+		.svc = QSEE_LISTENER_MGR,
+		.cmd = QSEE_LISTENER_REGISTER,
+		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL),
+		.allow_positive_status = true,
+	};
+	phys_addr_t phys;
+	int ret;
+
+	if (copy_from_user(&request, arg, sizeof(request)))
+		return -EFAULT;
+
+	listener = qsee_find_listener(request.id);
+	if (!listener || request.size != listener->size)
+		return -EINVAL;
+
+	if (mutex_lock_interruptible(&skeymast_lock))
+		return -ERESTARTSYS;
+
+	if (file->private_data || listener->claimed) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (stopped_on_listener) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+
+	listener->buffer = qcom_tzmem_alloc(listener_pool, listener->size, GFP_KERNEL);
+	if (!listener->buffer) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	memset(listener->buffer, 0, listener->size);
+
+	phys = qcom_tzmem_to_phys(listener->buffer);
+	if (!phys || phys + listener->size - 1 > U32_MAX) {
+		ret = -EFAULT;
+		goto free;
+	}
+
+	desc.args[0] = listener->id;
+	desc.args[1] = phys;
+	desc.args[2] = listener->size;
+	dma_wmb();
+	ret = qcom_scm_skeymast_call(&desc, NULL);
+	if (ret)
+		goto free;
+
+	mutex_lock(&listener->lock);
+	listener->state = QSEE_LISTENER_IDLE;
+	listener->online = true;
+	mutex_unlock(&listener->lock);
+	listener->claimed = true;
+	smp_store_release(&file->private_data, listener);
+	goto unlock;
+
+free:
+	qcom_tzmem_free(listener->buffer);
+	listener->buffer = NULL;
+unlock:
+	mutex_unlock(&skeymast_lock);
+	return ret;
+}
+
+static int qsee_listener_receive(struct qsee_listener *listener,
+				 const struct qcom_qsee_message *message)
+{
+	int ret;
+
+	do {
+		ret = wait_event_interruptible(listener->wait,
+				READ_ONCE(listener->state) == QSEE_LISTENER_REQUESTED);
+		if (ret)
+			return ret;
+
+		mutex_lock(&listener->lock);
+		if (listener->state != QSEE_LISTENER_REQUESTED) {
+			ret = -EAGAIN;
+		} else if (copy_to_user(u64_to_user_ptr(message->buffer),
+					listener->buffer, message->size)) {
+			ret = -EFAULT;
+		} else {
+			listener->state = QSEE_LISTENER_RECEIVED;
+		}
+		mutex_unlock(&listener->lock);
+	} while (ret == -EAGAIN);
+
+	return ret;
+}
+
+static int qsee_listener_respond(struct qsee_listener *listener,
+				 const struct qcom_qsee_message *message)
+{
+	int ret = 0;
+
+	mutex_lock(&listener->lock);
+	if (listener->state != QSEE_LISTENER_RECEIVED) {
+		/* The request timed out: QSEE no longer waits for it. */
+		ret = -ETIMEDOUT;
+	} else if (copy_from_user(listener->buffer, u64_to_user_ptr(message->buffer),
+				  message->size)) {
+		ret = -EFAULT;
+	} else {
+		memset(listener->buffer + message->size, 0,
+		       listener->size - message->size);
+		listener->state = QSEE_LISTENER_ANSWERED;
+	}
+	mutex_unlock(&listener->lock);
+	wake_up_all(&listener->wait);
+
+	return ret;
+}
+
+static long qsee_listener_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct qsee_listener *listener;
+	struct qcom_qsee_message message;
+
+	if (cmd == QCOM_QSEE_LISTENER_REGISTER)
+		return qsee_listener_register(file, (void __user *)arg);
+	if (cmd != QCOM_QSEE_LISTENER_RECEIVE && cmd != QCOM_QSEE_LISTENER_RESPOND)
+		return -ENOTTY;
+
+	/* Pairs with the release in qsee_listener_register() */
+	listener = smp_load_acquire(&file->private_data);
+	if (!listener)
+		return -ENOTCONN;
+	if (copy_from_user(&message, (void __user *)arg, sizeof(message)))
+		return -EFAULT;
+	if (!message.size || message.size > listener->size || message.reserved)
+		return -EINVAL;
+
+	return cmd == QCOM_QSEE_LISTENER_RECEIVE ?
+	       qsee_listener_receive(listener, &message) :
+	       qsee_listener_respond(listener, &message);
+}
+
+static int qsee_listener_open(struct inode *inode, struct file *file)
+{
+	file->private_data = NULL;
+	return nonseekable_open(inode, file);
+}
+
+static int qsee_listener_release(struct inode *inode, struct file *file)
+{
+	struct qsee_listener *listener = file->private_data;
+	struct qcom_scm_desc desc = {
+		.owner = QSEE_OWNER_OS,
+		.svc = QSEE_LISTENER_MGR,
+		.cmd = QSEE_LISTENER_DEREGISTER,
+		.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
+		.allow_positive_status = true,
+	};
+	int ret;
+
+	if (!listener)
+		return 0;
+
+	/* Fail a pending request first: its caller holds both QSEE locks. */
+	mutex_lock(&listener->lock);
+	listener->online = false;
+	mutex_unlock(&listener->lock);
+	wake_up_all(&listener->wait);
+
+	mutex_lock(&skeymast_lock);
+	desc.args[0] = listener->id;
+	ret = stopped_on_listener ? -EOPNOTSUPP : qcom_scm_skeymast_call(&desc, NULL);
+	if (ret) {
+		/* QSEE may still use the buffer: leave it and the listener claimed. */
+		pr_err("qcom_qsee: failed to remove listener %#x: %d\n",
+		       listener->id, ret);
+	} else {
+		qcom_tzmem_free(listener->buffer);
+		listener->buffer = NULL;
+		listener->claimed = false;
+	}
+	mutex_unlock(&skeymast_lock);
+
+	return 0;
+}
+
+static const struct file_operations qsee_listener_fops = {
+	.owner = THIS_MODULE,
+	.open = qsee_listener_open,
+	.release = qsee_listener_release,
+	.unlocked_ioctl = qsee_listener_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice qsee_listener_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "qcom_qsee_listener",
+	.fops = &qsee_listener_fops,
+	.mode = 0600,
+};
+
+static int qsee_listener_init(struct device *dev)
+{
+	const struct qcom_tzmem_pool_config config = {
+		.policy = QCOM_TZMEM_POLICY_ON_DEMAND,
+		.max_size = SZ_1M,
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(qsee_listeners); i++) {
+		mutex_init(&qsee_listeners[i].lock);
+		init_waitqueue_head(&qsee_listeners[i].wait);
+	}
+
+	listener_pool = devm_qcom_tzmem_pool_new(dev, &config);
+	if (IS_ERR(listener_pool))
+		return PTR_ERR(listener_pool);
+
+	/* Listeners never pass memory, so their scatter list table stays empty. */
+	listener_table = qcom_tzmem_alloc(listener_pool, PAGE_SIZE, GFP_KERNEL);
+	if (!listener_table)
+		return -ENOMEM;
+	memset(listener_table, 0, PAGE_SIZE);
+
+	listener_ws = wakeup_source_register(dev, "qcom_qsee_listener");
+	return 0;
+}
+
+static void widevine_register(struct device *dev)
+{
+	int ret;
+
+	qsee_listener_misc.parent = dev;
+	ret = misc_register(&qsee_listener_misc);
+	if (!ret) {
+		widevine_misc.parent = dev;
+		ret = misc_register(&widevine_misc);
+	}
+	if (ret)
+		dev_warn(dev, "Widevine QSEE device registration failed: %d\n", ret);
+}
+
 static void fingerprint_register(struct device *dev)
 {
 	const struct qcom_tzmem_pool_config firmware_config = {
@@ -583,6 +993,9 @@ static void fingerprint_register(struct device *dev)
 	ret = misc_register(&fingerprint_misc);
 	if (ret)
 		dev_warn(dev, "fingerprint QSEE device registration failed: %d\n", ret);
+
+	/* Shares the pools above. */
+	widevine_register(dev);
 }
 
 int qcom_scm_skeymast_init(struct device *dev)
@@ -610,6 +1023,11 @@ int qcom_scm_skeymast_init(struct device *dev)
 	skeymast_pool = devm_qcom_tzmem_pool_new(dev, &config);
 	if (IS_ERR(skeymast_pool))
 		return PTR_ERR(skeymast_pool);
+
+	/* Every QSEE call may need the table to answer a listener request. */
+	ret = qsee_listener_init(dev);
+	if (ret)
+		return ret;
 
 	skeymast_misc.parent = dev;
 	ret = misc_register(&skeymast_misc);

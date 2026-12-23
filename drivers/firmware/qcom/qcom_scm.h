@@ -69,6 +69,10 @@ struct qcom_scm_res {
 
 int qcom_scm_skeymast_init(struct device *dev);
 int qcom_scm_skeymast_call(const struct qcom_scm_desc *desc, u32 *app_id);
+int qcom_scm_qsee_call_listeners(const struct qcom_scm_desc *desc, u32 *app_id);
+bool qcom_qsee_serve_listener(u64 id);
+phys_addr_t qcom_qsee_listener_table(void);
+#define QCOM_QSEE_LISTENER_TABLE_SIZE 32
 
 int qcom_scm_wait_for_wq_completion(struct device *dev, u32 wq_ctx);
 int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending);
