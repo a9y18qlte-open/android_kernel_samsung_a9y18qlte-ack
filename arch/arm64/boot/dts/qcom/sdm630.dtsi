@@ -645,6 +645,24 @@
 		#size-cells = <2>;
 		ranges;
 
+		/* IOVA the hardware does not treat as this kind of protected memory. */
+		venus_non_pixel_iova: venus-non-pixel-iova {
+			iommu-addresses = <&venus_non_pixel 0x0 0x1000000>,
+					  <&venus_non_pixel 0x29000000 0xd7000000>;
+		};
+
+		/* IOVA the hardware does not treat as this kind of protected memory. */
+		venus_pixel_iova: venus-pixel-iova {
+			iommu-addresses = <&venus_pixel 0x0 0x29000000>,
+					  <&venus_pixel 0x51000000 0xaf000000>;
+		};
+
+		/* IOVA the hardware does not treat as this kind of protected memory. */
+		venus_bitstream_iova: venus-bitstream-iova {
+			iommu-addresses = <&venus_bitstream 0x0 0x51000000>,
+					  <&venus_bitstream 0x79000000 0x87000000>;
+		};
+
 		wlan_msa_guard: wlan-msa-guard@85600000 {
 			reg = <0x0 0x85600000 0x0 0x100000>;
 			no-map;
@@ -1989,6 +2007,13 @@
 			ranges;
 			status = "disabled";
 
+			mdp_secure: secure-planes {
+				compatible = "qcom,sdm660-mdp-secure";
+				iommus = <&mmss_smmu 1>;
+				qcom,secure-vmid = <10>;
+				status = "disabled";
+			};
+
 			mdp: display-controller@c901000 {
 				compatible = "qcom,sdm630-mdp5", "qcom,mdp5";
 				reg = <0x0c901000 0x89000>;
@@ -2629,6 +2654,8 @@
 				 <&mmss_smmu 0x431>;
 			memory-region = <&venus_region>;
 			power-domains = <&mmcc VENUS_GDSC>;
+			#address-cells = <1>;
+			#size-cells = <1>;
 			status = "disabled";
 
 			video-decoder {
@@ -2643,6 +2670,49 @@
 				clocks = <&mmcc VIDEO_SUBCORE0_CLK>;
 				clock-names = "vcodec0_core";
 				power-domains = <&mmcc VENUS_CORE0_GDSC>;
+			};
+
+			venus_bitstream: secure-bitstream {
+				compatible = "qcom,sdm660-venus-secure-bitstream";
+				iommus = <&mmss_smmu 0x500>,
+					 <&mmss_smmu 0x502>,
+					 <&mmss_smmu 0x509>,
+					 <&mmss_smmu 0x50a>,
+					 <&mmss_smmu 0x50b>,
+					 <&mmss_smmu 0x50e>,
+					 <&mmss_smmu 0x526>,
+					 <&mmss_smmu 0x529>,
+					 <&mmss_smmu 0x52b>;
+				memory-region = <&venus_bitstream_iova>;
+				qcom,secure-vmid = <9>;
+				status = "disabled";
+			};
+
+			venus_pixel: secure-pixel {
+				compatible = "qcom,sdm660-venus-secure-pixel";
+				iommus = <&mmss_smmu 0x504>,
+					 <&mmss_smmu 0x50c>,
+					 <&mmss_smmu 0x510>,
+					 <&mmss_smmu 0x52c>;
+				memory-region = <&venus_pixel_iova>;
+				qcom,secure-vmid = <10>;
+				status = "disabled";
+			};
+
+			venus_non_pixel: secure-non-pixel {
+				compatible = "qcom,sdm660-venus-secure-non-pixel";
+				iommus = <&mmss_smmu 0x505>,
+					 <&mmss_smmu 0x507>,
+					 <&mmss_smmu 0x508>,
+					 <&mmss_smmu 0x50d>,
+					 <&mmss_smmu 0x50f>,
+					 <&mmss_smmu 0x525>,
+					 <&mmss_smmu 0x528>,
+					 <&mmss_smmu 0x52d>,
+					 <&mmss_smmu 0x540>;
+				memory-region = <&venus_non_pixel_iova>;
+				qcom,secure-vmid = <11>;
+				status = "disabled";
 			};
 		};
 
