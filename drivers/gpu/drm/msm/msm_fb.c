@@ -289,3 +289,35 @@ out_unref:
 		drm_gem_object_put(bos[i]);
 	return ERR_PTR(ret);
 }
+
+/* Wrap memory that the driver has allocated itself. */
+struct drm_framebuffer *msm_framebuffer_import_nv12(struct drm_device *dev,
+		struct dma_buf *dmabuf, u32 width, u32 height, u32 stride, u32 uv_offset)
+{
+	struct drm_mode_fb_cmd2 mode_cmd = {
+		.width = width,
+		.height = height,
+		.pixel_format = DRM_FORMAT_NV12,
+		.flags = DRM_MODE_FB_MODIFIERS,
+		.pitches = { stride, stride },
+		.offsets = { 0, uv_offset },
+	};
+	struct drm_gem_object *bos[2];
+	struct drm_framebuffer *fb;
+
+	bos[0] = msm_gem_prime_import(dev, dmabuf);
+	if (IS_ERR(bos[0]))
+		return ERR_CAST(bos[0]);
+
+	/* one reference for each plane */
+	drm_gem_object_get(bos[0]);
+	bos[1] = bos[0];
+
+	fb = msm_framebuffer_init(dev, drm_format_info(DRM_FORMAT_NV12), &mode_cmd, bos);
+	if (IS_ERR(fb)) {
+		drm_gem_object_put(bos[1]);
+		drm_gem_object_put(bos[0]);
+	}
+
+	return fb;
+}

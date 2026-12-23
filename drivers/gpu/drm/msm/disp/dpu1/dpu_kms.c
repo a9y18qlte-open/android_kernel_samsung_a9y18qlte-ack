@@ -35,6 +35,7 @@
 #include "dpu_hw_vbif.h"
 #include "dpu_kms.h"
 #include "dpu_plane.h"
+#include "dpu_rot.h"
 #include "dpu_vbif.h"
 #include "dpu_writeback.h"
 
@@ -448,6 +449,17 @@ static void dpu_kms_disable_commit(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+}
+
+/* The fences have signaled and the previous commits are on the screen. */
+static void dpu_kms_prepare_commit(struct msm_kms *kms, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *new_state;
+	struct drm_plane *plane;
+	int i;
+
+	for_each_new_plane_in_state(state, plane, new_state, i)
+		dpu_plane_prepare_commit(plane, new_state);
 }
 
 static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_commit *state)
@@ -1126,6 +1138,7 @@ static const struct msm_kms_funcs kms_funcs = {
 	.enable_commit   = dpu_kms_enable_commit,
 	.disable_commit  = dpu_kms_disable_commit,
 	.check_mode_changed = dpu_kms_check_mode_changed,
+	.prepare_commit  = dpu_kms_prepare_commit,
 	.flush_commit    = dpu_kms_flush_commit,
 	.wait_flush      = dpu_kms_wait_flush,
 	.defer_wait_flush = dpu_kms_defer_wait_flush,
@@ -1142,6 +1155,8 @@ static const struct msm_kms_funcs kms_funcs = {
 static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms)
 {
 	struct msm_mmu *mmu;
+
+	dpu_rot_destroy(dpu_kms);
 
 	if (dpu_kms->base.secure_vm) {
 		mmu = to_msm_vm(dpu_kms->base.secure_vm)->mmu;
@@ -1170,6 +1185,7 @@ static void _dpu_kms_secure_mmu_init(struct dpu_kms *dpu_kms)
 	struct platform_device *pdev = NULL;
 	struct drm_gpuvm *vm;
 	struct device_node *np;
+	int ret;
 
 	np = of_get_compatible_child(mdss_dev->of_node, "qcom,sdm660-mdp-secure");
 	if (np && of_device_is_available(np))
@@ -1187,6 +1203,10 @@ static void _dpu_kms_secure_mmu_init(struct dpu_kms *dpu_kms)
 
 	dpu_kms->secure_dev = &pdev->dev;
 	dpu_kms->base.secure_vm = vm;
+
+	ret = dpu_rot_init(dpu_kms, &pdev->dev);
+	if (ret)
+		DPU_ERROR("no rotation of protected planes: %d\n", ret);
 }
 
 static int _dpu_kms_mmu_init(struct dpu_kms *dpu_kms)
@@ -1649,12 +1669,39 @@ static struct platform_driver dpu_driver = {
 	},
 };
 
+/*
+ * The device for the protected stream is used by the display controller. Bind
+ * to it, or the clock controller waits for it and never lets go of the power
+ * domains that were on at boot.
+ */
+static int dpu_secure_dev_probe(struct platform_device *pdev)
+{
+	return 0;
+}
+
+static const struct of_device_id dpu_secure_dt_match[] = {
+	{ .compatible = "qcom,sdm660-mdp-secure" },
+	{}
+};
+
+static struct platform_driver dpu_secure_driver = {
+	.probe = dpu_secure_dev_probe,
+	.driver = {
+		.name = "msm_dpu_secure",
+		.of_match_table = dpu_secure_dt_match,
+		.suppress_bind_attrs = true,
+	},
+	.driver_managed_dma = true,
+};
+
 void __init msm_dpu_register(void)
 {
+	platform_driver_register(&dpu_secure_driver);
 	platform_driver_register(&dpu_driver);
 }
 
 void __exit msm_dpu_unregister(void)
 {
 	platform_driver_unregister(&dpu_driver);
+	platform_driver_unregister(&dpu_secure_driver);
 }

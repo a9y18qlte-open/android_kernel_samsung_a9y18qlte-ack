@@ -56,11 +56,16 @@
 
 extern bool dpu_use_virtual_planes;
 
+struct dpu_rot;
+
 struct dpu_kms {
 	struct msm_kms base;
 
 	/* the stream for protected memory, NULL if there is none */
 	struct device *secure_dev;
+
+	/* turns frames in protected memory, NULL if there is none */
+	struct dpu_rot *rot;
 
 	struct drm_device *dev;
 	const struct dpu_mdss_cfg *catalog;

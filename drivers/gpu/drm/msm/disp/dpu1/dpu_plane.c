@@ -25,6 +25,7 @@
 #include "dpu_hw_util.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
+#include "dpu_rot.h"
 #include "dpu_vbif.h"
 #include "dpu_plane.h"
 
@@ -642,6 +643,59 @@ static void _dpu_plane_color_fill(struct dpu_plane *pdpu,
 	}
 }
 
+/* Whether the frame has to be turned in memory before a pipe can fetch it. */
+static bool dpu_plane_needs_rot(struct drm_plane *plane, const struct drm_plane_state *state)
+{
+	return _dpu_plane_get_kms(plane)->rot && drm_rotation_90_or_270(state->rotation);
+}
+
+/* What is left to do for the pipe. */
+static unsigned int dpu_plane_pipe_rotation(struct drm_plane *plane,
+					    const struct drm_plane_state *state)
+{
+	return dpu_plane_needs_rot(plane, state) ? DRM_MODE_ROTATE_0 : state->rotation;
+}
+
+static int dpu_plane_prepare_rot(struct drm_plane *plane, struct drm_plane_state *new_state)
+{
+	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
+	struct drm_plane_state *old_state = plane->state;
+	struct dpu_rot_buf *buf;
+
+	if (!new_state->visible || !dpu_plane_needs_rot(plane, new_state)) {
+		dpu_rot_buf_put(pstate->rot_buf);
+		pstate->rot_buf = NULL;
+		return 0;
+	}
+
+	/* The new state has a reference to the frame that is shown already. */
+	if (pstate->rot_buf && old_state->fb == new_state->fb &&
+	    old_state->rotation == new_state->rotation && !new_state->fence)
+		return 0;
+
+	buf = dpu_rot_buf_get(_dpu_plane_get_kms(plane), new_state->fb);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	dpu_rot_buf_put(pstate->rot_buf);
+	pstate->rot_buf = buf;
+	pstate->rot_pending = true;
+
+	return 0;
+}
+
+void dpu_plane_prepare_commit(struct drm_plane *plane, struct drm_plane_state *new_state)
+{
+	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
+
+	if (!pstate->rot_pending)
+		return;
+
+	pstate->rot_pending = false;
+	dpu_rot_run(_dpu_plane_get_kms(plane), new_state->fb, pstate->rot_buf,
+		    new_state->rotation);
+}
+
 static int dpu_plane_prepare_fb(struct drm_plane *plane,
 		struct drm_plane_state *new_state)
 {
@@ -665,6 +719,13 @@ static int dpu_plane_prepare_fb(struct drm_plane *plane,
 	ret = msm_framebuffer_prepare(new_state->fb, pstate->needs_dirtyfb);
 	if (ret) {
 		DPU_ERROR("failed to prepare framebuffer\n");
+		return ret;
+	}
+
+	ret = dpu_plane_prepare_rot(plane, new_state);
+	if (ret) {
+		DPU_ERROR("failed to get a buffer for rotation: %d\n", ret);
+		msm_framebuffer_cleanup(new_state->fb, pstate->needs_dirtyfb);
 		return ret;
 	}
 
@@ -755,7 +816,8 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
 	if (pipe_hw_caps->features & BIT(DPU_SSPP_INLINE_ROTATION))
 		supported_rotations |= DRM_MODE_ROTATE_90;
 
-	pipe_cfg->rotation = drm_rotation_simplify(new_plane_state->rotation,
+	pipe_cfg->rotation = drm_rotation_simplify(dpu_plane_pipe_rotation(&pdpu->base,
+									   new_plane_state),
 						   supported_rotations);
 
 	min_src_size = MSM_FORMAT_IS_YUV(fmt) ? 2 : 1;
@@ -839,6 +901,12 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
 	if (pstate->stage >= pdpu->catalog->caps->max_mixer_blendstages) {
 		DPU_ERROR("> %d plane stages assigned\n",
 			  pdpu->catalog->caps->max_mixer_blendstages - DPU_STAGE_0);
+		return -EINVAL;
+	}
+
+	if (dpu_plane_needs_rot(plane, new_plane_state) &&
+	    !dpu_rot_supports(_dpu_plane_get_kms(plane), new_plane_state->fb)) {
+		DPU_DEBUG_PLANE(pdpu, "cannot turn this framebuffer\n");
 		return -EINVAL;
 	}
 
@@ -970,6 +1038,10 @@ static int dpu_plane_split(struct drm_plane *plane,
 		} else {
 			memset(r_pipe_cfg, 0, sizeof(struct dpu_sw_pipe_cfg));
 		}
+
+		/* The pipes fetch the frame that was turned already. */
+		if (dpu_plane_needs_rot(plane, new_plane_state))
+			continue;
 
 		drm_rect_rotate_inv(&pipe_cfg->src_rect,
 				    new_plane_state->fb->width,
@@ -1357,7 +1429,7 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
 	reqs.scale = (plane_state->src_w >> 16 != plane_state->crtc_w) ||
 		(plane_state->src_h >> 16 != plane_state->crtc_h);
 
-	reqs.rot90 = drm_rotation_90_or_270(plane_state->rotation);
+	reqs.rot90 = drm_rotation_90_or_270(dpu_plane_pipe_rotation(plane, plane_state));
 
 	for (i = 0; i < STAGES_PER_PLANE; i++) {
 		if (prev_adjacent_pstate[i] &&
@@ -1646,7 +1718,7 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	struct drm_plane_state *state = plane->state;
 	struct dpu_plane_state *pstate = to_dpu_plane_state(state);
 	struct drm_crtc *crtc = state->crtc;
-	struct drm_framebuffer *fb = state->fb;
+	struct drm_framebuffer *fb = pstate->rot_buf ? pstate->rot_buf->fb : state->fb;
 	bool is_rt_pipe;
 	const struct msm_format *fmt =
 		msm_framebuffer_format(fb);
@@ -1658,7 +1730,9 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	pstate->needs_qos_remap |= (is_rt_pipe != pdpu->is_rt_pipe);
 	pdpu->is_rt_pipe = is_rt_pipe;
 
-	dpu_format_populate_addrs(new_state->fb, &pstate->layout);
+	if (pstate->rot_buf)
+		dpu_format_populate_plane_sizes(fb, &pstate->layout);
+	dpu_format_populate_addrs(fb, &pstate->layout);
 
 	DPU_DEBUG_PLANE(pdpu, "FB[%u] " DRM_RECT_FP_FMT "->crtc%u " DRM_RECT_FMT
 			", %p4cc ubwc %d\n", fb->base.id, DRM_RECT_FP_ARG(&state->src),
@@ -1689,6 +1763,10 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 					_dpu_plane_calc_clk(&crtc->mode,
 							    &pstate->pipe_cfg[i]));
 	}
+
+	/* The frame is also read and written once to turn it. */
+	if (pstate->rot_buf)
+		pstate->plane_fetch_bw *= 3;
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)
@@ -1744,6 +1822,7 @@ static void dpu_plane_destroy_state(struct drm_plane *plane,
 		struct drm_plane_state *state)
 {
 	__drm_atomic_helper_plane_destroy_state(state);
+	dpu_rot_buf_put(to_dpu_plane_state(state)->rot_buf);
 	kfree(to_dpu_plane_state(state));
 }
 
@@ -1773,6 +1852,9 @@ dpu_plane_duplicate_state(struct drm_plane *plane)
 	DPU_DEBUG_PLANE(pdpu, "\n");
 
 	pstate->pending = false;
+	pstate->rot_pending = false;
+	if (pstate->rot_buf)
+		kref_get(&pstate->rot_buf->ref);
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);
 
@@ -2004,7 +2086,8 @@ struct drm_plane *dpu_plane_init(struct drm_device *dev,
 
 
 	plane = dpu_plane_init_common(dev, type, possible_crtcs,
-				      pipe_hw->cap->features & BIT(DPU_SSPP_INLINE_ROTATION),
+				      pipe_hw->cap->features & BIT(DPU_SSPP_INLINE_ROTATION) ||
+				      (kms->rot && pipe_hw->cap->sblk->csc_blk.len),
 				      pipe_hw->cap->sblk->format_list,
 				      pipe_hw->cap->sblk->num_formats,
 				      pipe);
@@ -2034,7 +2117,7 @@ struct drm_plane *dpu_plane_init_virtual(struct drm_device *dev,
 	struct drm_plane *plane = NULL;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
-	bool has_inline_rotation = false;
+	bool has_rotation = kms->rot;
 	const u32 *format_list = NULL;
 	u32 num_formats = 0;
 	int i;
@@ -2044,7 +2127,7 @@ struct drm_plane *dpu_plane_init_virtual(struct drm_device *dev,
 		const struct dpu_sspp_cfg *cfg = &kms->catalog->sspp[i];
 
 		if (test_bit(DPU_SSPP_INLINE_ROTATION, &cfg->features))
-			has_inline_rotation = true;
+			has_rotation = true;
 
 		if (!format_list ||
 		    cfg->sblk->csc_blk.len) {
@@ -2054,7 +2137,7 @@ struct drm_plane *dpu_plane_init_virtual(struct drm_device *dev,
 	}
 
 	plane = dpu_plane_init_common(dev, type, possible_crtcs,
-				      has_inline_rotation,
+				      has_rotation,
 				      format_list,
 				      num_formats,
 				      SSPP_NONE);

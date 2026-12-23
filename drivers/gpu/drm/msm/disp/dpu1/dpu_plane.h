@@ -14,6 +14,8 @@
 #include "dpu_hw_mdss.h"
 #include "dpu_hw_sspp.h"
 
+struct dpu_rot_buf;
+
 /**
  * struct dpu_plane_state: Define dpu extension of drm plane state object
  * @base:	base drm plane state object
@@ -28,6 +30,8 @@
  * @plane_clk: calculated clk per plane
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @layout:     framebuffer memory layout
+ * @rot_buf:	the frame after rotation, if the pipe cannot do that itself
+ * @rot_pending: the frame has yet to be put into @rot_buf
  */
 struct dpu_plane_state {
 	struct drm_plane_state base;
@@ -43,10 +47,15 @@ struct dpu_plane_state {
 	bool needs_dirtyfb;
 
 	struct dpu_hw_fmt_layout layout;
+
+	struct dpu_rot_buf *rot_buf;
+	bool rot_pending;
 };
 
 #define to_dpu_plane_state(x) \
 	container_of(x, struct dpu_plane_state, base)
+
+void dpu_plane_prepare_commit(struct drm_plane *plane, struct drm_plane_state *new_state);
 
 void dpu_plane_flush(struct drm_plane *plane);
 
