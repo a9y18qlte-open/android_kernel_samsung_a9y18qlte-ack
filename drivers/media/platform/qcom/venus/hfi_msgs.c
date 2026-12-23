@@ -545,6 +545,25 @@ static void hfi_session_etb_done(struct venus_core *core,
 			    pkt->filled_len, pkt->offset, 0, 0, 0);
 }
 
+/*
+ * HFI 3xx firmware leaves the crop out of the sequence change event, but it
+ * has the visible part of every decoded frame in the message for the frame.
+ */
+static void update_crop(struct venus_inst *inst,
+			const struct hfi_msg_session_fbd_uncompressed_plane0_pkt *pkt)
+{
+	if (!pkt->frame_width || pkt->start_x_coord >= inst->width ||
+	    pkt->frame_width > inst->width - pkt->start_x_coord ||
+	    !pkt->frame_height || pkt->start_y_coord >= inst->height ||
+	    pkt->frame_height > inst->height - pkt->start_y_coord)
+		return;
+
+	inst->crop.left = pkt->start_x_coord;
+	inst->crop.top = pkt->start_y_coord;
+	inst->crop.width = pkt->frame_width;
+	inst->crop.height = pkt->frame_height;
+}
+
 static void hfi_session_ftb_done(struct venus_core *core,
 				 struct venus_inst *inst, void *packet)
 {
@@ -586,6 +605,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 			buffer_type = HFI_BUFFER_OUTPUT2;
 
 		error = pkt->error_type;
+
+		if (IS_V3(core) && error == HFI_ERR_NONE && filled_len)
+			update_crop(inst, pkt);
 	} else {
 		error = HFI_ERR_SESSION_INVALID_PARAMETER;
 	}
