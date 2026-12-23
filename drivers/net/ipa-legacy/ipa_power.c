@@ -425,6 +425,15 @@ void ipa_power_exit(struct ipa_power *power)
 
 	pm_runtime_disable(dev);
 	pm_runtime_dont_use_autosuspend(dev);
+
+	/* A failed probe gets here with the hardware still powered */
+	if (!pm_runtime_status_suspended(dev)) {
+		clk_disable_unprepare(clk);
+		icc_bulk_disable(power->interconnect_count,
+				 power->interconnect);
+		pm_runtime_set_suspended(dev);
+	}
+
 	ipa_power_retention_exit(power);
 	ipa_interconnect_exit(power);
 	kfree(power);
