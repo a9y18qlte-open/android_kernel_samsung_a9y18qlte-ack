@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/mfd/syscon.h>
 #include <sound/soc.h>
@@ -228,7 +229,13 @@ struct wcd_iir_filter_ctl {
 
 struct msm8916_wcd_digital_priv {
 	struct clk *ahbclk, *mclk;
+	struct device *dev;
+	void __iomem *base;
+	struct snd_soc_component *component;
+	bool sys_suspended;
 };
+
+#define MSM8916_WCD_DIGITAL_AUTOSUSPEND_MS	1000
 
 static const unsigned long rx_gain_reg[] = {
 	LPASS_CDC_RX1_VOL_CTL_B2_CTL,
@@ -855,8 +862,16 @@ static int msm8916_wcd_digital_component_probe(struct snd_soc_component *compone
 	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(component->dev);
 
 	snd_soc_component_set_drvdata(component, priv);
+	priv->component = component;
 
 	return 0;
+}
+
+static void msm8916_wcd_digital_component_remove(struct snd_soc_component *component)
+{
+	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(component->dev);
+
+	priv->component = NULL;
 }
 
 static int msm8916_wcd_digital_component_set_sysclk(struct snd_soc_component *component,
@@ -1160,6 +1175,7 @@ static struct snd_soc_dai_driver msm8916_wcd_digital_dai[] = {
 
 static const struct snd_soc_component_driver msm8916_wcd_digital = {
 	.probe			= msm8916_wcd_digital_component_probe,
+	.remove			= msm8916_wcd_digital_component_remove,
 	.set_sysclk		= msm8916_wcd_digital_component_set_sysclk,
 	.controls		= msm8916_wcd_digital_snd_controls,
 	.num_controls		= ARRAY_SIZE(msm8916_wcd_digital_snd_controls),
@@ -1167,12 +1183,50 @@ static const struct snd_soc_component_driver msm8916_wcd_digital = {
 	.num_dapm_widgets	= ARRAY_SIZE(msm8916_wcd_digital_dapm_widgets),
 	.dapm_routes		= msm8916_wcd_digital_audio_map,
 	.num_dapm_routes	= ARRAY_SIZE(msm8916_wcd_digital_audio_map),
-	.idle_bias_on		= 1,
 	.use_pmdown_time	= 1,
 	.endianness		= 1,
 };
 
+/*
+ * The registers are only accessible while MCLK runs, and MCLK keeps the ADSP
+ * and with it the XO awake. Mixer writes come at any time, so turn the clock on
+ * for the access. The registers keep their contents while it is off.
+ */
+static int msm8916_wcd_digital_reg_read(void *context, unsigned int reg,
+					unsigned int *val)
+{
+	struct msm8916_wcd_digital_priv *priv = context;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(priv->dev);
+	if (ret < 0)
+		return ret;
+
+	*val = readl(priv->base + reg);
+	pm_runtime_put_autosuspend(priv->dev);
+
+	return 0;
+}
+
+static int msm8916_wcd_digital_reg_write(void *context, unsigned int reg,
+					 unsigned int val)
+{
+	struct msm8916_wcd_digital_priv *priv = context;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(priv->dev);
+	if (ret < 0)
+		return ret;
+
+	writel(val, priv->base + reg);
+	pm_runtime_put_autosuspend(priv->dev);
+
+	return 0;
+}
+
 static const struct regmap_config msm8916_codec_regmap_config = {
+	.reg_read = msm8916_wcd_digital_reg_read,
+	.reg_write = msm8916_wcd_digital_reg_write,
 	.reg_bits = 32,
 	.reg_stride = 4,
 	.val_bits = 32,
@@ -1180,11 +1234,35 @@ static const struct regmap_config msm8916_codec_regmap_config = {
 	.cache_type = REGCACHE_FLAT,
 };
 
+static int msm8916_wcd_digital_enable_clks(struct msm8916_wcd_digital_priv *priv)
+{
+	int ret;
+
+	ret = clk_prepare_enable(priv->ahbclk);
+	if (ret < 0) {
+		dev_err(priv->dev, "failed to enable ahbclk %d\n", ret);
+		return ret;
+	}
+
+	ret = clk_prepare_enable(priv->mclk);
+	if (ret < 0) {
+		dev_err(priv->dev, "failed to enable mclk %d\n", ret);
+		clk_disable_unprepare(priv->ahbclk);
+	}
+
+	return ret;
+}
+
+static void msm8916_wcd_digital_disable_clks(struct msm8916_wcd_digital_priv *priv)
+{
+	clk_disable_unprepare(priv->mclk);
+	clk_disable_unprepare(priv->ahbclk);
+}
+
 static int msm8916_wcd_digital_probe(struct platform_device *pdev)
 {
 	struct msm8916_wcd_digital_priv *priv;
 	struct device *dev = &pdev->dev;
-	void __iomem *base;
 	struct regmap *digital_map;
 	int ret;
 
@@ -1192,56 +1270,114 @@ static int msm8916_wcd_digital_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(base))
-		return PTR_ERR(base);
-
-	digital_map =
-	    devm_regmap_init_mmio(&pdev->dev, base,
-				  &msm8916_codec_regmap_config);
-	if (IS_ERR(digital_map))
-		return PTR_ERR(digital_map);
+	priv->dev = dev;
+	priv->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(priv->base))
+		return PTR_ERR(priv->base);
 
 	ret = msm8916_wcd_digital_get_clks(pdev, priv);
 	if (ret < 0)
 		return ret;
 
-	ret = clk_prepare_enable(priv->ahbclk);
-	if (ret < 0) {
-		dev_err(dev, "failed to enable ahbclk %d\n", ret);
+	ret = msm8916_wcd_digital_enable_clks(priv);
+	if (ret < 0)
 		return ret;
-	}
-
-	ret = clk_prepare_enable(priv->mclk);
-	if (ret < 0) {
-		dev_err(dev, "failed to enable mclk %d\n", ret);
-		goto err_clk;
-	}
 
 	dev_set_drvdata(dev, priv);
 
-	ret = devm_snd_soc_register_component(dev, &msm8916_wcd_digital,
-				      msm8916_wcd_digital_dai,
-				      ARRAY_SIZE(msm8916_wcd_digital_dai));
+	pm_runtime_set_autosuspend_delay(dev, MSM8916_WCD_DIGITAL_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_get_noresume(dev);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+
+	digital_map = devm_regmap_init(dev, NULL, priv,
+				       &msm8916_codec_regmap_config);
+	if (IS_ERR(digital_map)) {
+		ret = PTR_ERR(digital_map);
+		goto err_pm;
+	}
+
+	ret = snd_soc_register_component(dev, &msm8916_wcd_digital,
+					 msm8916_wcd_digital_dai,
+					 ARRAY_SIZE(msm8916_wcd_digital_dai));
 	if (ret)
-		goto err_mclk;
+		goto err_pm;
+
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 
-err_mclk:
-	clk_disable_unprepare(priv->mclk);
-err_clk:
-	clk_disable_unprepare(priv->ahbclk);
+err_pm:
+	pm_runtime_disable(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+	pm_runtime_put_noidle(dev);
+	pm_runtime_set_suspended(dev);
+	msm8916_wcd_digital_disable_clks(priv);
 	return ret;
 }
 
 static void msm8916_wcd_digital_remove(struct platform_device *pdev)
 {
 	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(&pdev->dev);
+	struct device *dev = &pdev->dev;
 
-	clk_disable_unprepare(priv->mclk);
-	clk_disable_unprepare(priv->ahbclk);
+	snd_soc_unregister_component(dev);
+	pm_runtime_disable(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+	if (!pm_runtime_status_suspended(dev))
+		msm8916_wcd_digital_disable_clks(priv);
+	pm_runtime_set_suspended(dev);
 }
+
+static int msm8916_wcd_digital_runtime_suspend(struct device *dev)
+{
+	msm8916_wcd_digital_disable_clks(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static int msm8916_wcd_digital_runtime_resume(struct device *dev)
+{
+	return msm8916_wcd_digital_enable_clks(dev_get_drvdata(dev));
+}
+
+static int msm8916_wcd_digital_suspend(struct device *dev)
+{
+	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	/* A voice call keeps running while the CPUs sleep */
+	if (priv->component && snd_soc_component_active(priv->component))
+		return 0;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		return ret;
+
+	priv->sys_suspended = true;
+
+	return 0;
+}
+
+static int msm8916_wcd_digital_resume(struct device *dev)
+{
+	struct msm8916_wcd_digital_priv *priv = dev_get_drvdata(dev);
+
+	if (!priv->sys_suspended)
+		return 0;
+
+	priv->sys_suspended = false;
+
+	return pm_runtime_force_resume(dev);
+}
+
+static const struct dev_pm_ops msm8916_wcd_digital_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(msm8916_wcd_digital_suspend,
+			    msm8916_wcd_digital_resume)
+	RUNTIME_PM_OPS(msm8916_wcd_digital_runtime_suspend,
+		       msm8916_wcd_digital_runtime_resume, NULL)
+};
 
 static const struct of_device_id msm8916_wcd_digital_match_table[] = {
 	{ .compatible = "qcom,msm8916-wcd-digital-codec" },
@@ -1254,6 +1390,7 @@ static struct platform_driver msm8916_wcd_digital_driver = {
 	.driver = {
 		   .name = "msm8916-wcd-digital-codec",
 		   .of_match_table = msm8916_wcd_digital_match_table,
+		   .pm = pm_ptr(&msm8916_wcd_digital_pm_ops),
 	},
 	.probe = msm8916_wcd_digital_probe,
 	.remove = msm8916_wcd_digital_remove,
