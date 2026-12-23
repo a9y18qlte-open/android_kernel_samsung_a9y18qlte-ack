@@ -10,6 +10,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include "q6afe.h"
 #include "q6core.h"
 #include "q6cvp.h"
@@ -238,7 +239,8 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 		q6cvp_send_media_format(cvp, rx_port, false);
 		q6cvp_send_media_format(cvp, tx_port, true);
 	} else {
-		q6cvp_send_dev_channels(cvp, 2, 1);
+		/* Bluetooth has one microphone, the built-in path has two */
+		q6cvp_send_dev_channels(cvp, tx_port == q6afe_get_port_id(SLIMBUS_7_TX) ? 1 : 2, 1);
 	}
 
 	q6cvp_topology_commit(cvp);

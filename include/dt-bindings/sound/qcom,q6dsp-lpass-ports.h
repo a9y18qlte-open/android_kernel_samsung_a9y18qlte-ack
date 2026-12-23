@@ -156,6 +156,9 @@
 #define LPI_MI2S_TX_5		150
 #define LPI_MI2S_RX_6		151
 #define LPI_MI2S_TX_6		152
+/* Keep the receive port even and the transmit port odd, as for SLIMBUS_0..6 */
+#define SLIMBUS_7_RX		154
+#define SLIMBUS_7_TX		155
 
 #define LPASS_CLK_ID_PRI_MI2S_IBIT	1
 #define LPASS_CLK_ID_PRI_MI2S_EBIT	2
