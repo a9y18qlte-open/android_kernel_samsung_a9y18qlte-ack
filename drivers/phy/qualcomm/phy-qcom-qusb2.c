@@ -446,6 +446,7 @@ struct override_params {
  *
  * @cfg_ahb_clk: AHB2PHY interface clock
  * @ref_clk: phy reference clock
+ * @ref_src_clk: optional source of the phy reference clock
  * @iface_clk: phy interface clock
  * @phy_reset: phy reset control
  * @vregs: regulator supplies bulk data
@@ -466,6 +467,7 @@ struct qusb2_phy {
 
 	struct clk *cfg_ahb_clk;
 	struct clk *ref_clk;
+	struct clk *ref_src_clk;
 	struct clk *iface_clk;
 	struct reset_control *phy_reset;
 	struct regulator_bulk_data vregs[QUSB2_NUM_VREGS];
@@ -639,6 +641,27 @@ static int qusb2_phy_set_mode(struct phy *phy,
 	return 0;
 }
 
+static int qusb2_phy_ref_clk_enable(struct qusb2_phy *qphy)
+{
+	int ret;
+
+	ret = clk_prepare_enable(qphy->ref_src_clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(qphy->ref_clk);
+	if (ret)
+		clk_disable_unprepare(qphy->ref_src_clk);
+
+	return ret;
+}
+
+static void qusb2_phy_ref_clk_disable(struct qusb2_phy *qphy)
+{
+	clk_disable_unprepare(qphy->ref_clk);
+	clk_disable_unprepare(qphy->ref_src_clk);
+}
+
 static int __maybe_unused qusb2_phy_runtime_suspend(struct device *dev)
 {
 	struct qusb2_phy *qphy = dev_get_drvdata(dev);
@@ -697,7 +720,7 @@ static int __maybe_unused qusb2_phy_runtime_suspend(struct device *dev)
 	}
 
 	if (!qphy->has_se_clk_scheme)
-		clk_disable_unprepare(qphy->ref_clk);
+		qusb2_phy_ref_clk_disable(qphy);
 
 	clk_disable_unprepare(qphy->cfg_ahb_clk);
 	clk_disable_unprepare(qphy->iface_clk);
@@ -731,7 +754,7 @@ static int __maybe_unused qusb2_phy_runtime_resume(struct device *dev)
 	}
 
 	if (!qphy->has_se_clk_scheme) {
-		ret = clk_prepare_enable(qphy->ref_clk);
+		ret = qusb2_phy_ref_clk_enable(qphy);
 		if (ret) {
 			dev_err(dev, "failed to enable ref clk, %d\n", ret);
 			goto disable_ahb_clk;
@@ -859,7 +882,7 @@ static int qusb2_phy_init(struct phy *phy)
 	}
 
 	if (!qphy->has_se_clk_scheme) {
-		ret = clk_prepare_enable(qphy->ref_clk);
+		ret = qusb2_phy_ref_clk_enable(qphy);
 		if (ret) {
 			dev_err(&phy->dev, "failed to enable ref clk, %d\n",
 				ret);
@@ -895,7 +918,7 @@ static int qusb2_phy_init(struct phy *phy)
 
 disable_ref_clk:
 	if (!qphy->has_se_clk_scheme)
-		clk_disable_unprepare(qphy->ref_clk);
+		qusb2_phy_ref_clk_disable(qphy);
 assert_phy_reset:
 	reset_control_assert(qphy->phy_reset);
 disable_ahb_clk:
@@ -917,7 +940,7 @@ static int qusb2_phy_exit(struct phy *phy)
 		      qphy->cfg->disable_ctrl);
 
 	if (!qphy->has_se_clk_scheme)
-		clk_disable_unprepare(qphy->ref_clk);
+		qusb2_phy_ref_clk_disable(qphy);
 
 	reset_control_assert(qphy->phy_reset);
 
@@ -1027,6 +1050,11 @@ static int qusb2_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(qphy->ref_clk))
 		return dev_err_probe(dev, PTR_ERR(qphy->ref_clk),
 				     "failed to get ref clk\n");
+
+	qphy->ref_src_clk = devm_clk_get_optional(dev, "ref_src");
+	if (IS_ERR(qphy->ref_src_clk))
+		return dev_err_probe(dev, PTR_ERR(qphy->ref_src_clk),
+				     "failed to get ref src clk\n");
 
 	qphy->iface_clk = devm_clk_get_optional(dev, "iface");
 	if (IS_ERR(qphy->iface_clk))
