@@ -270,6 +270,7 @@ static const struct file_operations pn547_dev_fops = {
 static int pn547_probe(struct i2c_client *client)
 {
 	struct pn547_dev *dev;
+	struct clk *boot_clk;
 	int ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
@@ -312,6 +313,23 @@ static int pn547_probe(struct i2c_client *client)
 		if (ret)
 			return ret;
 	}
+
+	/*
+	 * rf_clk only runs while the chip asserts its clock request pin. The
+	 * RPM clock driver also votes for the always-on variant at boot, drop
+	 * that vote or the crystal oscillator never stops in system suspend.
+	 */
+	boot_clk = devm_clk_get_optional(&client->dev, "boot");
+	if (IS_ERR(boot_clk)) {
+		ret = dev_err_probe(&client->dev, PTR_ERR(boot_clk),
+				    "failed to get boot clock\n");
+		goto err_clk;
+	}
+
+	ret = clk_prepare_enable(boot_clk);
+	if (ret)
+		goto err_clk;
+	clk_disable_unprepare(boot_clk);
 
 	dev->pvdd_reg = devm_regulator_get_optional(&client->dev, "nfc_pvdd");
 	if (IS_ERR(dev->pvdd_reg)) {
@@ -384,33 +402,10 @@ static const struct i2c_device_id pn547_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, pn547_id);
 
-static int pn547_suspend(struct device *d)
-{
-	struct pn547_dev *dev = dev_get_drvdata(d);
-
-	if (dev->rf_clk)
-		clk_disable_unprepare(dev->rf_clk);
-
-	return 0;
-}
-
-static int pn547_resume(struct device *d)
-{
-	struct pn547_dev *dev = dev_get_drvdata(d);
-
-	if (dev->rf_clk)
-		return clk_prepare_enable(dev->rf_clk);
-
-	return 0;
-}
-
-static DEFINE_SIMPLE_DEV_PM_OPS(pn547_pm_ops, pn547_suspend, pn547_resume);
-
 static struct i2c_driver pn547_driver = {
 	.driver = {
 		.name = "pn547",
 		.of_match_table = pn547_of_match,
-		.pm = pm_sleep_ptr(&pn547_pm_ops),
 	},
 	.probe = pn547_probe,
 	.remove = pn547_remove,
