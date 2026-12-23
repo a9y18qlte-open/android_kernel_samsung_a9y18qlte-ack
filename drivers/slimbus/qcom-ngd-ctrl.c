@@ -74,6 +74,9 @@
 #define SLIM_USR_MC_DEFINE_CHAN		0x20
 #define SLIM_USR_MC_DEF_ACT_CHAN	0x21
 #define SLIM_USR_MC_CHAN_CTRL		0x23
+#define SLIM_USR_CHAN_REMOVE		(2 << 6)
+/* Channel messages carry only the low bits of the client's address */
+#define SLIM_USR_CLIENT_MASK		0x1f
 #define SLIM_USR_MC_RECONFIG_NOW	0x24
 #define SLIM_USR_MC_REQ_BW		0x28
 #define SLIM_USR_MC_CONNECT_SRC		0x2C
@@ -1018,7 +1021,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			wbuf[txn.msg->num_bytes++] = port->ch.data_fmt << 5 |
+						     (sdev->laddr & SLIM_USR_CLIENT_MASK);
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
@@ -1082,6 +1086,65 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
 				txn.mt);
 	}
+
+	return ret;
+}
+
+/*
+ * The ADSP owns the channels. Until they are removed there, it keeps the bus
+ * running and never sleeps.
+ */
+static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
+{
+	struct slim_device *sdev = rt->dev;
+	struct slim_controller *ctrl = sdev->ctrl;
+	struct slim_val_inf msg = {0};
+	u8 wbuf[SLIM_MSGQ_BUF_LEN];
+	u8 rbuf[SLIM_MSGQ_BUF_LEN];
+	struct slim_msg_txn txn = {0,};
+	int i, ret;
+
+	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
+	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
+	txn.la = SLIM_LA_MGR;
+	txn.msg = &msg;
+	msg.wbuf = wbuf;
+	msg.rbuf = rbuf;
+
+	ret = slim_alloc_txn_tid(ctrl, &txn);
+	if (ret)
+		return ret;
+
+	wbuf[msg.num_bytes++] = SLIM_USR_CHAN_REMOVE |
+				(sdev->laddr & SLIM_USR_CLIENT_MASK);
+	wbuf[msg.num_bytes++] = txn.tid;
+	for (i = 0; i < rt->num_ports; i++)
+		wbuf[msg.num_bytes++] = rt->ports[i].ch.id;
+
+	txn.mc = SLIM_USR_MC_CHAN_CTRL;
+	txn.rl = msg.num_bytes + 4;
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
+	if (ret)
+		goto err;
+
+	ret = slim_alloc_txn_tid(ctrl, &txn);
+	if (ret)
+		return ret;
+
+	wbuf[0] = txn.tid;
+	wbuf[1] = sdev->laddr;
+	msg.num_bytes = 2;
+	txn.mc = SLIM_USR_MC_RECONFIG_NOW;
+	txn.rl = msg.num_bytes + 4;
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
+	if (ret)
+		goto err;
+
+	return 0;
+
+err:
+	slim_free_txn_tid(ctrl, &txn);
+	dev_err(&sdev->dev, "cannot remove channels: MC:0x%x %d\n", txn.mc, ret);
 
 	return ret;
 }
@@ -1632,6 +1695,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
 	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
 	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
+	ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
 	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
 	ctrl->ctrl.wakeup = NULL;
 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
