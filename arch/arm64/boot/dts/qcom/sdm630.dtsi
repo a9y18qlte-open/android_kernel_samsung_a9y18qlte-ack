@@ -2007,8 +2007,11 @@
 			ranges;
 			status = "disabled";
 
-			mdp_secure: secure-planes {
+			mdp_secure: secure-planes@c9a8800 {
 				compatible = "qcom,sdm660-mdp-secure";
+				reg = <0x0c9a8800 0x2600>;
+				clocks = <&mmcc MDSS_ROT_CLK>;
+				clock-names = "rot";
 				iommus = <&mmss_smmu 1>;
 				qcom,secure-vmid = <10>;
 				status = "disabled";
