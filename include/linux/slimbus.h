@@ -80,6 +80,9 @@ struct slim_device {
  * @driver: SLIMbus device drivers should initialize name and owner field of
  *	    this structure
  * @id_table: List of SLIMbus devices supported by this driver
+ * @may_be_absent: The device can be off the bus while the driver is bound, for
+ *	    example because another subsystem powers it. The driver has to call
+ *	    slim_get_logical_addr() before it talks to the device.
  */
 
 struct slim_driver {
@@ -90,6 +93,7 @@ struct slim_driver {
 				 enum slim_device_status s);
 	struct device_driver		driver;
 	const struct slim_device_id	*id_table;
+	bool				may_be_absent;
 };
 #define to_slim_driver(d) container_of_const(d, struct slim_driver, driver)
 
