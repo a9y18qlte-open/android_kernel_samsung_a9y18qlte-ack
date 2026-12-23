@@ -95,9 +95,15 @@
 #define STATUS3_PRETMROFF	BIT(4)
 #define STATUS3_FASTTMROFF	BIT(5)
 
+#define MUIC_REG_CTRL		0x02
+#define MUIC_CTRL_AUTO_SW	BIT(2)
 #define MUIC_REG_INT1		0x03
 #define MUIC_REG_DEVT1		0x0a
 #define MUIC_REG_DEVT3		0x0c
+#define MUIC_REG_MANSW1		0x13
+/* D- in bits 7:5, D+ in bits 4:2; 0 leaves the lines open */
+#define MANSW1_OPEN		0
+#define MANSW1_USB		((1 << 5) | (1 << 2))
 #define MUIC_REG_RSVDID2	0x16
 #define RSVDID2_BCD_RESCAN	BIT(4)
 #define MUIC_REG_CHGTYPE	0x17
@@ -224,6 +230,49 @@ static void sm5705_chg_bcd_rescan(struct sm5705_chg *chg)
 	i2c_smbus_write_byte_data(chg->muic, MUIC_REG_RSVDID2, v | RSVDID2_BCD_RESCAN);
 	usleep_range(1000, 2000);
 	i2c_smbus_write_byte_data(chg->muic, MUIC_REG_RSVDID2, v & ~RSVDID2_BCD_RESCAN);
+}
+
+/*
+ * Automatic switching depends on the ID resistance, which is meaningless
+ * behind a Type-C port: a USB cable can read as a UART cable, or as no
+ * accessory at all, and D+/D- then go to the debug UART or stay open. Like the
+ * stock driver in Type-C mode, select the USB path by hand once a USB host was
+ * detected, and go back to automatic switching on detach.
+ */
+static void sm5705_chg_usb_path(struct sm5705_chg *chg, bool usb)
+{
+	int ctrl = i2c_smbus_read_byte_data(chg->muic, MUIC_REG_CTRL);
+	int sw = i2c_smbus_read_byte_data(chg->muic, MUIC_REG_MANSW1);
+	int ret;
+
+	if (ctrl < 0 || sw < 0)
+		return;
+
+	if (!usb) {
+		if (!(ctrl & MUIC_CTRL_AUTO_SW)) {
+			i2c_smbus_write_byte_data(chg->muic, MUIC_REG_MANSW1, MANSW1_OPEN);
+			i2c_smbus_write_byte_data(chg->muic, MUIC_REG_CTRL,
+						  ctrl | MUIC_CTRL_AUTO_SW);
+		}
+		return;
+	}
+
+	if (!(ctrl & MUIC_CTRL_AUTO_SW) && sw == MANSW1_USB)
+		return;
+
+	/* Open the lines first so that the host sees a new connection */
+	ret = i2c_smbus_write_byte_data(chg->muic, MUIC_REG_MANSW1, MANSW1_OPEN);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(chg->muic, MUIC_REG_CTRL,
+						ctrl & ~MUIC_CTRL_AUTO_SW);
+	if (!ret) {
+		msleep(200);
+		ret = i2c_smbus_write_byte_data(chg->muic, MUIC_REG_MANSW1, MANSW1_USB);
+	}
+	if (ret)
+		dev_err(&chg->client->dev, "failed to select the USB path: %d\n", ret);
+	else
+		dev_info(&chg->client->dev, "USB path selected\n");
 }
 
 static enum power_supply_usb_type sm5705_chg_cable(struct sm5705_chg *chg)
@@ -662,6 +711,11 @@ static void sm5705_chg_work(struct work_struct *work)
 			type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		else if (!chg->online && !chg->chgtype)
 			sm5705_chg_bcd_rescan(chg);
+		if (!online)
+			sm5705_chg_usb_path(chg, false);
+		else if (type == POWER_SUPPLY_USB_TYPE_SDP ||
+			 type == POWER_SUPPLY_USB_TYPE_CDP)
+			sm5705_chg_usb_path(chg, true);
 		changed = online != chg->online || type != chg->type;
 		chg->online = online;
 		chg->type = type;
