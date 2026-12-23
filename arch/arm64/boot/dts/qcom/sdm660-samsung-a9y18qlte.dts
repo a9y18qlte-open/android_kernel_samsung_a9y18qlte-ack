@@ -716,6 +716,18 @@
 	status = "okay";
 };
 
+&venus_bitstream {
+	status = "okay";
+};
+
+&venus_non_pixel {
+	status = "okay";
+};
+
+&venus_pixel {
+	status = "okay";
+};
+
 &sdhc_2 {
 	cd-gpios = <&tlmm 54 GPIO_ACTIVE_HIGH>;
 	vmmc-supply = <&tflash_en_reg>;
