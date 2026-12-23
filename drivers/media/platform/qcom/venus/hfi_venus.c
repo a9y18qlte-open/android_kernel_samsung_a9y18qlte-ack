@@ -10,6 +10,7 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 
 #include "core.h"
@@ -1137,6 +1138,10 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	void __iomem *wrapper_base;
 
 	if (!hdev)
+		return IRQ_NONE;
+
+	/* After a firmware error an interrupt can be left that nobody handled. */
+	if (pm_runtime_suspended(core->dev))
 		return IRQ_NONE;
 
 	cpu_cs_base = hdev->core->cpu_cs_base;
