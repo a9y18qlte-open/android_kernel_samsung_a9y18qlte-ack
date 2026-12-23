@@ -5,6 +5,7 @@
  */
 
 #include <linux/dma-map-ops.h>
+#include <linux/firmware/qcom/qcom_secure_heap.h>
 #include <linux/vmalloc.h>
 #include <linux/spinlock.h>
 #include <linux/shmem_fs.h>
@@ -102,6 +103,15 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 /*
  * Get/put for VMAs in VMs shared between contexts: kms->vm, gpu->vm
  */
+
+/* Neither the CPU nor the GPU may touch the memory: that resets the device. */
+bool msm_gem_is_protected(struct drm_gem_object *obj)
+{
+	u32 vmid;
+
+	return drm_gem_is_imported(obj) &&
+	       qcom_secure_heap_get_table(obj->import_attach->dmabuf, &vmid);
+}
 
 void msm_gem_vma_get(struct drm_gem_object *obj)
 {
@@ -659,6 +669,17 @@ int msm_gem_set_iova(struct drm_gem_object *obj,
 	return ret;
 }
 
+bool msm_kms_is_secure_vm(struct drm_gpuvm *vm)
+{
+#ifdef CONFIG_DRM_MSM_KMS
+	struct msm_drm_private *priv = vm->drm->dev_private;
+
+	return priv->kms && priv->kms->secure_vm == vm;
+#else
+	return false;
+#endif
+}
+
 static bool is_kms_vm(struct drm_gpuvm *vm)
 {
 #ifdef CONFIG_DRM_MSM_KMS
@@ -1142,6 +1163,9 @@ static void msm_gem_free_object(struct drm_gem_object *obj)
 static int msm_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+
+	if (msm_gem_is_protected(obj))
+		return -EPERM;
 
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = msm_gem_pgprot(msm_obj, vma_get_page_prot(vma));

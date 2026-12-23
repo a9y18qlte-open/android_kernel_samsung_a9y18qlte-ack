@@ -262,6 +262,8 @@ struct msm_gem_object {
 };
 #define to_msm_bo(x) container_of(x, struct msm_gem_object, base)
 
+bool msm_gem_is_protected(struct drm_gem_object *obj);
+bool msm_kms_is_secure_vm(struct drm_gpuvm *vm);
 void msm_gem_vma_get(struct drm_gem_object *obj);
 void msm_gem_vma_put(struct drm_gem_object *obj);
 

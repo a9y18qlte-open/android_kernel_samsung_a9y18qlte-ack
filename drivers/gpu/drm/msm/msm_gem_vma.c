@@ -379,6 +379,10 @@ msm_gem_vma_new(struct drm_gpuvm *gpuvm, struct drm_gem_object *obj,
 		return ERR_PTR(-EINVAL);
 	}
 
+	/* Protected objs only fit the vm of the display stream for them: */
+	if (obj && msm_gem_is_protected(obj) && !msm_kms_is_secure_vm(gpuvm))
+		return ERR_PTR(-EPERM);
+
 	drm_gpuvm_resv_assert_held(&vm->base);
 
 	vma = kzalloc_obj(*vma);
