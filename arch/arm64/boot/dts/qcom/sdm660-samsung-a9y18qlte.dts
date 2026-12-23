@@ -938,6 +938,32 @@
 	status = "okay";
 };
 
+&slimbam_bt {
+	status = "okay";
+};
+
+&slim_bt {
+	status = "okay";
+
+	slim@3 {
+		reg = <3>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		btfm_ifd: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		btfm: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+			slim-ifc-dev = <&btfm_ifd>;
+			#sound-dai-cells = <1>;
+		};
+	};
+};
+
 &pm660l_codec {
 	vdd-cdc-io-supply = <&vreg_s4a_2p04>;
 	vdd-cdc-tx-rx-cx-supply = <&vreg_s4a_2p04>;
