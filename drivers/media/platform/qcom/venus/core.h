@@ -130,7 +130,18 @@ enum venus_fmt {
 	VENUS_FMT_XVID			= 13,
 };
 
+/* Private control: decode into protected memory. The ID is the one of msm-vidc. */
+#define V4L2_CID_VENUS_SECURE (V4L2_CTRL_CLASS_CODEC | 0x2018)
+
 struct intbuf;
+
+/* Kinds of protected memory, each with its own context bank. */
+enum venus_secure_bank {
+	VENUS_SECURE_BITSTREAM,
+	VENUS_SECURE_PIXEL,
+	VENUS_SECURE_NON_PIXEL,
+	VENUS_SECURE_BANKS,
+};
 
 struct venus_format {
 	u32 pixfmt;
@@ -166,6 +177,8 @@ struct venus_format {
  * @res:		a reference to venus resources structure
  * @dev:		convenience struct device pointer
  * @dev_dec:	convenience struct device pointer for decoder device
+ * @secure_devs: devices of the context banks for protected memory
+ * @has_secure: all of the above exist
  * @dev_enc:	convenience struct device pointer for encoder device
  * @use_tz:	a flag that suggests presence of trustzone
  * @fw:		structure of firmware parameters
@@ -223,6 +236,8 @@ struct venus_core {
 	struct device *dev;
 	struct device *dev_dec;
 	struct device *dev_enc;
+	struct device *secure_devs[VENUS_SECURE_BANKS];
+	bool has_secure;
 	unsigned int use_tz;
 	struct video_firmware {
 		struct device *dev;
@@ -466,6 +481,7 @@ enum venus_inst_modes {
  * @pic_struct:		bitstream progressive vs interlaced
  * @next_buf_last: a flag to mark next queued capture buffer as last
  * @drain_active:	Drain sequence is in progress
+ * @secure:	the session works in protected memory
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
  */
@@ -540,6 +556,7 @@ struct venus_inst {
 	unsigned int pic_struct;
 	bool next_buf_last;
 	bool drain_active;
+	bool secure;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
 };

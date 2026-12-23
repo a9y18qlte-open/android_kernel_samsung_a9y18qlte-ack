@@ -5,10 +5,32 @@
  */
 #include <linux/types.h>
 #include <media/v4l2-ctrls.h>
+#include <media/v4l2-mem2mem.h>
 
 #include "core.h"
 #include "helpers.h"
 #include "vdec.h"
+
+static int vdec_set_secure(struct venus_inst *inst, bool secure)
+{
+	struct vb2_queue *src_vq = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+	struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct venus_core *core = inst->core;
+
+	if (vb2_is_busy(src_vq) || vb2_is_busy(dst_vq))
+		return -EBUSY;
+
+	venus_helper_free_eos_buf(inst);
+
+	/* The CPU cannot map protected memory, so only take buffers from outside. */
+	src_vq->io_modes = secure ? VB2_DMABUF : VB2_MMAP | VB2_DMABUF;
+	dst_vq->io_modes = src_vq->io_modes;
+	src_vq->dev = secure ? core->secure_devs[VENUS_SECURE_BITSTREAM] : core->dev;
+	dst_vq->dev = secure ? core->secure_devs[VENUS_SECURE_PIXEL] : core->dev;
+	inst->secure = secure;
+
+	return 0;
+}
 
 static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -39,6 +61,8 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR:
 		ctr->conceal_color = *ctrl->p_new.p_s64;
 		break;
+	case V4L2_CID_VENUS_SECURE:
+		return vdec_set_secure(inst, ctrl->val);
 	default:
 		return -EINVAL;
 	}
@@ -93,12 +117,21 @@ static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
 	.g_volatile_ctrl = vdec_op_g_volatile_ctrl,
 };
 
+static const struct v4l2_ctrl_config vdec_secure_ctrl = {
+	.ops = &vdec_ctrl_ops,
+	.id = V4L2_CID_VENUS_SECURE,
+	.name = "Secure Mode",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.max = 1,
+	.step = 1,
+};
+
 int vdec_ctrl_init(struct venus_inst *inst)
 {
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 12);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 13);
 	if (ret)
 		return ret;
 
@@ -178,6 +211,9 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0,
 			  0xffffffffffffLL, 1, 0x8000800010LL);
+
+	if (inst->core->has_secure)
+		v4l2_ctrl_new_custom(&inst->ctrl_handler, &vdec_secure_ctrl, NULL);
 
 	ret = inst->ctrl_handler.error;
 	if (ret) {

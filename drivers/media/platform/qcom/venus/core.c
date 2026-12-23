@@ -9,6 +9,8 @@
 #include <linux/ioctl.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -428,6 +430,48 @@ err_free_iova:
 	return ret;
 }
 
+static void venus_secure_deinit(struct venus_core *core)
+{
+	core->has_secure = false;
+	for (unsigned int i = 0; i < VENUS_SECURE_BANKS; i++) {
+		put_device(core->secure_devs[i]);
+		core->secure_devs[i] = NULL;
+	}
+}
+
+/* Protected playback is optional: without it only the control is missing. */
+static void venus_secure_init(struct venus_core *core)
+{
+	static const char * const compatible[VENUS_SECURE_BANKS] = {
+		[VENUS_SECURE_BITSTREAM] = "qcom,sdm660-venus-secure-bitstream",
+		[VENUS_SECURE_PIXEL] = "qcom,sdm660-venus-secure-pixel",
+		[VENUS_SECURE_NON_PIXEL] = "qcom,sdm660-venus-secure-non-pixel",
+	};
+
+	for (unsigned int i = 0; i < VENUS_SECURE_BANKS; i++) {
+		struct platform_device *pdev = NULL;
+		struct device_node *np;
+
+		np = of_get_compatible_child(core->dev->of_node, compatible[i]);
+		if (np && of_device_is_available(np))
+			pdev = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!pdev)
+			goto none;
+
+		core->secure_devs[i] = &pdev->dev;
+		if (!iommu_get_domain_for_dev(&pdev->dev) ||
+		    dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32)))
+			goto none;
+		dma_set_max_seg_size(&pdev->dev, UINT_MAX);
+	}
+
+	core->has_secure = true;
+	return;
+none:
+	venus_secure_deinit(core);
+}
+
 static int venus_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -546,6 +590,8 @@ static int venus_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_remove_dynamic_nodes;
 
+	venus_secure_init(core);
+
 	ret = venus_enumerate_codecs(core, VIDC_SESSION_TYPE_DEC);
 	if (ret)
 		goto err_of_depopulate;
@@ -565,6 +611,7 @@ static int venus_probe(struct platform_device *pdev)
 	return 0;
 
 err_of_depopulate:
+	venus_secure_deinit(core);
 	of_platform_depopulate(dev);
 err_remove_dynamic_nodes:
 	venus_remove_dynamic_nodes(core);
@@ -604,6 +651,7 @@ static void venus_remove(struct platform_device *pdev)
 	WARN_ON(ret);
 
 	venus_shutdown(core);
+	venus_secure_deinit(core);
 	of_platform_depopulate(dev);
 
 	venus_firmware_deinit(core);
@@ -1261,4 +1309,5 @@ static struct platform_driver qcom_venus_driver = {
 module_platform_driver(qcom_venus_driver);
 
 MODULE_DESCRIPTION("Qualcomm Venus video encoder and decoder driver");
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL v2");

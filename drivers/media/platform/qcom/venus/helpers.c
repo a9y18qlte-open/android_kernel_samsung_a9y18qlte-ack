@@ -3,6 +3,9 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/dma-buf.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_secure_heap.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -34,12 +37,74 @@ struct intbuf {
 	void *va;
 	dma_addr_t da;
 	unsigned long attrs;
+	struct dma_buf_attachment *attach;	/* only for protected memory */
+	struct sg_table *sgt;
 	enum dpb_buf_owner owned_by;
 	u32 dpb_out_tag;
 };
 
+static enum venus_secure_bank intbuf_secure_bank(struct venus_inst *inst, u32 type)
+{
+	enum hfi_version ver = inst->core->res->hfi_version;
+
+	if (type == HFI_BUFFER_OUTPUT || type == HFI_BUFFER_OUTPUT2 ||
+	    type == HFI_BUFFER_INTERNAL_SCRATCH_2(ver))
+		return VENUS_SECURE_PIXEL;
+	if (type == HFI_BUFFER_INTERNAL_SCRATCH_1(ver) || type == HFI_BUFFER_INTERNAL_PERSIST_1)
+		return VENUS_SECURE_NON_PIXEL;
+	return VENUS_SECURE_BITSTREAM;
+}
+
+static int intbuf_alloc_secure(struct venus_inst *inst, struct intbuf *buf)
+{
+	static const u32 vmids[VENUS_SECURE_BANKS] = {
+		[VENUS_SECURE_BITSTREAM] = QCOM_SCM_VMID_CP_BITSTREAM,
+		[VENUS_SECURE_PIXEL] = QCOM_SCM_VMID_CP_PIXEL,
+		[VENUS_SECURE_NON_PIXEL] = QCOM_SCM_VMID_CP_NON_PIXEL,
+	};
+	enum venus_secure_bank bank = intbuf_secure_bank(inst, buf->type);
+	struct dma_buf *dmabuf;
+	int ret;
+
+	dmabuf = qcom_secure_heap_alloc(vmids[bank], buf->size);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	buf->attach = dma_buf_attach(dmabuf, inst->core->secure_devs[bank]);
+	if (IS_ERR(buf->attach)) {
+		ret = PTR_ERR(buf->attach);
+		goto put;
+	}
+
+	buf->sgt = dma_buf_map_attachment_unlocked(buf->attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(buf->sgt)) {
+		ret = PTR_ERR(buf->sgt);
+		goto detach;
+	}
+
+	/* The firmware needs one range. */
+	if (buf->sgt->nents != 1) {
+		ret = -EINVAL;
+		goto unmap;
+	}
+	buf->da = sg_dma_address(buf->sgt->sgl);
+	return 0;
+
+unmap:
+	dma_buf_unmap_attachment_unlocked(buf->attach, buf->sgt, DMA_BIDIRECTIONAL);
+detach:
+	dma_buf_detach(dmabuf, buf->attach);
+put:
+	dma_buf_put(dmabuf);
+	buf->attach = NULL;
+	return ret;
+}
+
 static int intbuf_alloc(struct venus_inst *inst, struct intbuf *buf)
 {
+	if (inst->secure)
+		return intbuf_alloc_secure(inst, buf);
+
 	buf->attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
 	buf->va = dma_alloc_attrs(inst->core->dev, buf->size, &buf->da, GFP_KERNEL,
 				  buf->attrs);
@@ -48,7 +113,17 @@ static int intbuf_alloc(struct venus_inst *inst, struct intbuf *buf)
 
 static void intbuf_free(struct venus_inst *inst, struct intbuf *buf)
 {
-	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da, buf->attrs);
+	struct dma_buf *dmabuf;
+
+	if (!buf->attach) {
+		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da, buf->attrs);
+		return;
+	}
+
+	dmabuf = buf->attach->dmabuf;
+	dma_buf_unmap_attachment_unlocked(buf->attach, buf->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_detach(dmabuf, buf->attach);
+	dma_buf_put(dmabuf);
 }
 
 bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
@@ -1494,11 +1569,28 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_init);
 
+/*
+ * The hardware may only touch protected memory in a secure session. Anything
+ * else makes the hypervisor reset the device, so never let it get that far.
+ */
+static bool venus_helper_secure_buf_ok(struct vb2_buffer *vb)
+{
+	u32 want = V4L2_TYPE_IS_OUTPUT(vb->type) ? QCOM_SCM_VMID_CP_BITSTREAM :
+						   QCOM_SCM_VMID_CP_PIXEL;
+	struct dma_buf *dmabuf = vb->planes[0].dbuf;
+	u32 vmid;
+
+	return dmabuf && qcom_secure_heap_get_table(dmabuf, &vmid) && vmid == want;
+}
+
 int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned int out_buf_size = venus_helper_get_opb_size(inst);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+
+	if (inst->secure && !venus_helper_secure_buf_ok(vb))
+		return -EINVAL;
 
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		if (vbuf->field == V4L2_FIELD_ANY)
