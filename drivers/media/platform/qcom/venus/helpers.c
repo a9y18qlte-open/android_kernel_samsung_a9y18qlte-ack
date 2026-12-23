@@ -38,6 +38,19 @@ struct intbuf {
 	u32 dpb_out_tag;
 };
 
+static int intbuf_alloc(struct venus_inst *inst, struct intbuf *buf)
+{
+	buf->attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
+	buf->va = dma_alloc_attrs(inst->core->dev, buf->size, &buf->da, GFP_KERNEL,
+				  buf->attrs);
+	return buf->va ? 0 : -ENOMEM;
+}
+
+static void intbuf_free(struct venus_inst *inst, struct intbuf *buf)
+{
+	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da, buf->attrs);
+}
+
 bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 {
 	struct venus_core *core = inst->core;
@@ -90,13 +103,51 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 }
 EXPORT_SYMBOL_GPL(venus_helper_check_codec);
 
+/* HFI 3xx firmware fails the session on an EOS buffer that it cannot map. */
+int venus_helper_get_eos_buf(struct venus_inst *inst, struct hfi_frame_data *fdata)
+{
+	struct intbuf *buf = inst->dec_eos;
+	int ret;
+
+	if (!buf) {
+		buf = kzalloc_obj(*buf);
+		if (!buf)
+			return -ENOMEM;
+
+		buf->type = HFI_BUFFER_INPUT;
+		buf->size = SZ_4K;
+		ret = intbuf_alloc(inst, buf);
+		if (ret) {
+			kfree(buf);
+			return ret;
+		}
+		inst->dec_eos = buf;
+	}
+
+	fdata->alloc_len = buf->size;
+	fdata->device_addr = buf->da;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(venus_helper_get_eos_buf);
+
+void venus_helper_free_eos_buf(struct venus_inst *inst)
+{
+	if (!inst->dec_eos)
+		return;
+
+	intbuf_free(inst, inst->dec_eos);
+	kfree(inst->dec_eos);
+	inst->dec_eos = NULL;
+}
+EXPORT_SYMBOL_GPL(venus_helper_free_eos_buf);
+
 static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
 {
 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
 
 	list_del_init(&buf->list);
-	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-		       buf->attrs);
+	intbuf_free(inst, buf);
 	kfree(buf);
 }
 
@@ -161,9 +212,7 @@ EXPORT_SYMBOL_GPL(venus_helper_free_dpb_bufs);
 
 int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 {
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev;
-	enum hfi_version ver = core->res->hfi_version;
+	enum hfi_version ver = inst->core->res->hfi_version;
 	struct hfi_buffer_requirements bufreq;
 	u32 buftype = inst->dpb_buftype;
 	unsigned int dpb_size = 0;
@@ -200,14 +249,9 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 
 		buf->type = buftype;
 		buf->size = dpb_size;
-		buf->attrs = DMA_ATTR_WRITE_COMBINE |
-			     DMA_ATTR_NO_KERNEL_MAPPING;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
-		if (!buf->va) {
-			ret = -ENOMEM;
+		ret = intbuf_alloc(inst, buf);
+		if (ret)
 			goto fail;
-		}
 		buf->owned_by = DRIVER;
 
 		id = ida_alloc_min(&inst->dpb_ids, VB2_MAX_FRAME, GFP_KERNEL);
@@ -256,14 +300,9 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 
 		buf->type = bufreq.type;
 		buf->size = bufreq.size;
-		buf->attrs = DMA_ATTR_WRITE_COMBINE |
-			     DMA_ATTR_NO_KERNEL_MAPPING;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
-		if (!buf->va) {
-			ret = -ENOMEM;
+		ret = intbuf_alloc(inst, buf);
+		if (ret)
 			goto fail;
-		}
 
 		memset(&bd, 0, sizeof(bd));
 		bd.buffer_size = buf->size;
@@ -283,7 +322,7 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 	return 0;
 
 dma_free:
-	dma_free_attrs(dev, buf->size, buf->va, buf->da, buf->attrs);
+	intbuf_free(inst, buf);
 fail:
 	kfree(buf);
 	return ret;
@@ -305,8 +344,7 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
 		ret = hfi_session_unset_buffers(inst, &bd);
 
 		list_del_init(&buf->list);
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		intbuf_free(inst, buf);
 		kfree(buf);
 	}
 
@@ -395,8 +433,7 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
 
 		ret = hfi_session_unset_buffers(inst, &bd);
 
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		intbuf_free(inst, buf);
 
 		list_del_init(&buf->list);
 		kfree(buf);

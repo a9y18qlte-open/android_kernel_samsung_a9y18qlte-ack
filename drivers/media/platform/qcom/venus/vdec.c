@@ -579,6 +579,12 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		else
 			fdata.device_addr = 0xdeadb000;
 
+		if (IS_V3(inst->core)) {
+			ret = venus_helper_get_eos_buf(inst, &fdata);
+			if (ret)
+				goto unlock;
+		}
+
 		ret = hfi_session_process_buf(inst, &fdata);
 
 		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
@@ -1762,6 +1768,7 @@ static int vdec_close(struct file *file)
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
+	venus_helper_free_eos_buf(inst);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
 
