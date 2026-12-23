@@ -711,6 +711,10 @@
 	dr_mode = "peripheral";
 };
 
+&mdp_secure {
+	status = "okay";
+};
+
 &venus {
 	firmware-name = "ap/image/venus.mdt";
 	status = "okay";
