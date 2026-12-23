@@ -2456,6 +2456,14 @@ config SND_SOC_WCD9335
 config SND_SOC_WCD_MBHC
 	tristate
 
+config SND_SOC_WCN3990_SLIM
+	tristate "WCN3990 Bluetooth SCO audio over SLIMbus"
+	depends on SLIMBUS
+	help
+	  Call audio between the audio DSP and a Bluetooth headset through
+	  the SLIMbus ports of the Qualcomm WCN3990, for phones that do not
+	  carry it over the Bluetooth UART.
+
 config SND_SOC_WCD934X
 	tristate "WCD9340/WCD9341 Codec"
 	depends on COMMON_CLK
