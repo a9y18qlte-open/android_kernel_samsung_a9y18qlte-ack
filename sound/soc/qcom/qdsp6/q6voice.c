@@ -602,6 +602,14 @@ static int q6voice_cal_set_blob(struct q6voice_cal_blob_uapi __user *arg)
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
 
+	/* No data: the device has no calibration, drop the previous device's */
+	if (!req.data_size && req.cal_type < Q6VOICE_CAL_MAX) {
+		mutex_lock(&q6voice_cal_lock);
+		q6voice_cal.entries[req.cal_type].valid = false;
+		mutex_unlock(&q6voice_cal_lock);
+		return 0;
+	}
+
 	if (!req.data_size || req.data_size > Q6VOICE_CAL_MAX_DATA_SIZE ||
 	    req.col_info_size > Q6VOICE_CAL_MAX_COL_INFO)
 		return -EINVAL;
