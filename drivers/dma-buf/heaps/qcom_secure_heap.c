@@ -34,11 +34,16 @@ static const unsigned int orders[] = { 8, 4, 0 };
 struct secure_heap {
 	const char *name;
 	u32 vmid;
+	gfp_t gfp;
 	struct dma_heap *heap;
 };
 
+/*
+ * The Widevine trusted application cuts the start address of an output block
+ * to 32 bits when it checks the protection, so it refuses all memory above.
+ */
 static struct secure_heap secure_heaps[] = {
-	{ .name = "qcom,cp-bitstream", .vmid = QCOM_SCM_VMID_CP_BITSTREAM },
+	{ .name = "qcom,cp-bitstream", .vmid = QCOM_SCM_VMID_CP_BITSTREAM, .gfp = GFP_DMA32 },
 	{ .name = "qcom,cp-pixel", .vmid = QCOM_SCM_VMID_CP_PIXEL },
 	{ .name = "qcom,cp-non-pixel", .vmid = QCOM_SCM_VMID_CP_NON_PIXEL },
 };
@@ -247,14 +252,16 @@ const struct sg_table *qcom_secure_heap_get_table(const struct dma_buf *dmabuf, 
 }
 EXPORT_SYMBOL_GPL(qcom_secure_heap_get_table);
 
-static struct page *secure_heap_alloc_block(size_t remaining, unsigned int *max_order)
+static struct page *secure_heap_alloc_block(struct secure_heap *heap, size_t remaining,
+					    unsigned int *max_order)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(orders); i++) {
 		struct page *page;
 
 		if (remaining < (PAGE_SIZE << orders[i]) || orders[i] > *max_order)
 			continue;
-		page = alloc_pages(orders[i] ? HIGH_ORDER_GFP : LOW_ORDER_GFP, orders[i]);
+		page = alloc_pages((orders[i] ? HIGH_ORDER_GFP : LOW_ORDER_GFP) | heap->gfp,
+				   orders[i]);
 		if (page) {
 			*max_order = orders[i];
 			return page;
@@ -293,7 +300,7 @@ static struct dma_buf *secure_heap_allocate(struct dma_heap *heap, unsigned long
 			ret = -EINTR;
 			goto free_pages;
 		}
-		page = secure_heap_alloc_block(remaining, &max_order);
+		page = secure_heap_alloc_block(secure, remaining, &max_order);
 		if (!page) {
 			ret = -ENOMEM;
 			goto free_pages;
