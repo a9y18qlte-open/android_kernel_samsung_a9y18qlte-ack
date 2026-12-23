@@ -32,6 +32,10 @@
 #define TDM_BCLK_RATE			6144000
 #define MI2S_BCLK_RATE			1536000
 
+/* SLIMbus channels of the Bluetooth call streams, as in the stock kernel */
+#define BT_SCO_RX_CHANNEL		157
+#define BT_SCO_TX_CHANNEL		161
+
 /*
  * Samsung boards (e.g. Galaxy A9 2018) do not wire the 3.5 mm jack to the
  * PM660L MBHC. A GPIO reports insertion, a second GPIO reports a button
@@ -79,6 +83,7 @@ struct sdm660_int_snd_data {
 	uint32_t int0_mi2s_clk_count;
 	uint32_t int3_mi2s_clk_count;
 	uint32_t ter_mi2s_clk_count;
+	unsigned int bt_wideband;
 };
 
 static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
@@ -175,6 +180,9 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 						 | SND_SOC_DAIFMT_NB_NF);
 
 		break;
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		break;
 	default:
 		dev_err(cpu->dev, "unimplemented afe dai\n");
 		return -ENOSYS;
@@ -230,6 +238,9 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		break;
 	default:
 		dev_err(cpu->dev, "unimplemented afe dai\n");
 		break;
@@ -239,6 +250,9 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 static unsigned int tdm_slot_off[] = {
 	0, 4, 8, 12, 16, 20, 24, 28
 };
+
+static const unsigned int bt_sco_rx_channel = BT_SCO_RX_CHANNEL;
+static const unsigned int bt_sco_tx_channel = BT_SCO_TX_CHANNEL;
 
 static int snd_sdm660_int_hw_params(struct snd_pcm_substream *stream,
 				    struct snd_pcm_hw_params *params)
@@ -291,6 +305,20 @@ static int snd_sdm660_int_hw_params(struct snd_pcm_substream *stream,
 			return ret;
 		}
 		break;
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		codec = snd_soc_rtd_to_codec(rtd, 0);
+
+		ret = snd_soc_dai_set_channel_map(cpu, 1, &bt_sco_tx_channel,
+						  1, &bt_sco_rx_channel);
+		if (!ret)
+			ret = snd_soc_dai_set_channel_map(codec, 1, &bt_sco_tx_channel,
+							  1, &bt_sco_rx_channel);
+		if (ret) {
+			dev_err(cpu->dev, "set channel map failed\n");
+			return ret;
+		}
+		break;
 	case LPI_MI2S_RX_0:
 	case LPI_MI2S_TX_3:
 	case TERTIARY_MI2S_RX:
@@ -328,9 +356,18 @@ static int sdm660_int_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+
+	/* The headset picks narrow or wide band speech when the link opens */
+	if (cpu->id == SLIMBUS_7_RX || cpu->id == SLIMBUS_7_TX) {
+		rate->min = rate->max = data->bt_wideband ? 16000 : 8000;
+		channels->min = channels->max = 1;
+		return 0;
+	}
 
 	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	if (cpu->id == PRIMARY_TDM_TX_0)
 		channels->min = channels->max = 1;
@@ -420,6 +457,42 @@ static void snd_sdm660_int_add_ops(struct snd_soc_card *card)
 }
 
 static const struct snd_soc_dapm_widget snd_sdm660_int_dapm_widgets[] = {
+};
+
+static const char * const bt_sample_rate_text[] = { "KHZ_8", "KHZ_16" };
+static SOC_ENUM_SINGLE_EXT_DECL(bt_sample_rate, bt_sample_rate_text);
+
+static int bt_sample_rate_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	ucontrol->value.enumerated.item[0] = data->bt_wideband;
+
+	return 0;
+}
+
+static int bt_sample_rate_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(card);
+	unsigned int val = ucontrol->value.enumerated.item[0];
+
+	if (val >= ARRAY_SIZE(bt_sample_rate_text))
+		return -EINVAL;
+	if (val == data->bt_wideband)
+		return 0;
+
+	data->bt_wideband = val;
+
+	return 1;
+}
+
+static const struct snd_kcontrol_new snd_sdm660_int_controls[] = {
+	SOC_ENUM_EXT("BT SampleRate", bt_sample_rate,
+		     bt_sample_rate_get, bt_sample_rate_put),
 };
 
 /* Must be called with sj->lock held */
@@ -637,6 +710,8 @@ static int snd_sdm660_int_probe(struct platform_device *pdev)
 	card->driver_name = "sdm660-internal";
 	card->dapm_widgets = snd_sdm660_int_dapm_widgets;
 	card->num_dapm_widgets = ARRAY_SIZE(snd_sdm660_int_dapm_widgets);
+	card->controls = snd_sdm660_int_controls;
+	card->num_controls = ARRAY_SIZE(snd_sdm660_int_controls);
 	card->dev = dev;
 	card->owner = THIS_MODULE;
 	card->late_probe = snd_sdm660_int_late_probe;
