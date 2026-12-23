@@ -803,6 +803,22 @@ static void qcom_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 	      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, cbndx) |
 	      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, s2cr->privcfg);
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), reg);
+
+	/*
+	 * Some firmware drops writes to the SMR of a stream that points to the
+	 * reserved context bank, as it does when the SMR is first set up. Then
+	 * the stream matches nothing, so write the SMR again once the stream
+	 * has a real context bank.
+	 */
+	if (qsmmu->bypass_quirk && s2cr->type == S2CR_TYPE_TRANS && smmu->smrs &&
+	    smmu->smrs[idx].valid) {
+		struct arm_smmu_smr *smr = smmu->smrs + idx;
+
+		reg = ARM_SMMU_SMR_VALID | FIELD_PREP(ARM_SMMU_SMR_ID, smr->id) |
+		      FIELD_PREP(ARM_SMMU_SMR_MASK, smr->mask);
+		if (arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(idx)) != reg)
+			arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_SMR(idx), reg);
+	}
 }
 
 static int qcom_smmu_def_domain_type(struct device *dev)
