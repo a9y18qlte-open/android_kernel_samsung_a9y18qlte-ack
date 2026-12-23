@@ -405,6 +405,12 @@
 &qusb2phy0 {
 	status = "okay";
 
+	/* The CML reference comes from LN_BB_CLK1, as on UFS */
+	clocks = <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>,
+		 <&gcc GCC_RX0_USB2_CLKREF_CLK>,
+		 <&rpmcc RPM_SMD_LN_BB_CLK>;
+	clock-names = "cfg_ahb", "ref", "ref_src";
+
 	vdd-supply = <&vreg_l1b_0p925>;
 	vdda-pll-supply = <&vreg_l10a_1p8>;
 	vdda-phy-dpdm-supply = <&vreg_l7b_3p125>;
@@ -858,8 +864,11 @@
 	nfc@2b {
 		compatible = "nxp,nxp-nci-i2c";
 		reg = <0x2b>;
-		clocks = <&rpmcc RPM_SMD_LN_BB_CLK3>;
-		clock-names = "rf_clk";
+		clocks = <&rpmcc RPM_SMD_LN_BB_CLK3_PIN>,
+			 <&rpmcc RPM_SMD_LN_BB_CLK3>;
+		clock-names = "rf_clk", "boot";
+		pinctrl-0 = <&nfc_clk_req_default>;
+		pinctrl-names = "default";
 		interrupts-extended = <&tlmm 40 IRQ_TYPE_EDGE_RISING>;
 		irq-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
 		enable-gpios = <&gpio_expander 12 GPIO_ACTIVE_HIGH>;
@@ -1122,6 +1131,7 @@
 
 	bluetooth {
 		compatible = "qcom,wcn3990-bt";
+		clocks = <&rpmcc RPM_SMD_RF_CLK1_PIN>;
 		vddio-supply = <&vreg_l9a_1p8>;
 		vddxo-supply = <&vreg_l9a_1p8>;
 		vddrf-supply = <&vreg_l6a_1p3>;
@@ -1150,6 +1160,13 @@
 };
 
 &pm660_gpios {
+	nfc_clk_req_default: nfc-clk-req-default-state {
+		pins = "gpio4";
+		function = "normal";
+		input-enable;
+		power-source = <1>;
+	};
+
 	jack_mdet_default: jack-mdet-default-state {
 		/*
 		 * GPIO3 sits on the plug detect line (stock moisture sense).
