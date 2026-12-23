@@ -419,8 +419,11 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	if (ctrl->disable_stream)
-		ctrl->disable_stream(stream);
+	if (ctrl->disable_stream) {
+		ret = ctrl->disable_stream(stream);
+		if (ret)
+			return ret;
+	}
 
 	ret = slim_do_transfer(ctrl, &txn);
 	if (ret)
@@ -453,8 +456,14 @@ int slim_stream_unprepare(struct slim_stream_runtime *stream)
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	for (i = 0; i < stream->num_ports; i++)
-		slim_disconnect_port(stream, &stream->ports[i]);
+	/*
+	 * Removing a channel disconnects its ports as well. Doing it twice
+	 * leaves the port dead the next time it is connected.
+	 */
+	for (i = 0; i < stream->num_ports; i++) {
+		if (stream->ports[i].ch.state != SLIM_CH_STATE_REMOVED)
+			slim_disconnect_port(stream, &stream->ports[i]);
+	}
 
 	kfree(stream->ports);
 	stream->ports = NULL;
