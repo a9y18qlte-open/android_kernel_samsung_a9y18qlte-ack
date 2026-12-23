@@ -444,6 +444,8 @@ enum venus_inst_modes {
  * @eos_buf:	buffer signalling the end of the encoder input on HFI 3xx
  * @eos_addr:	device address of @eos_buf
  * @dec_eos:	buffer signalling the end of the decoder input on HFI 3xx
+ * @dec_probe:	output buffer for the time until the stream size is known on HFI 3xx
+ * @dec_probe_queued:	the firmware has @dec_probe
  * @reconf_wait:	wait queue for resolution change event
  * @subscriptions:	used to hold current events subscriptions
  * @buf_count:		used to count number of buffers (reqbuf(0))
@@ -519,6 +521,8 @@ struct venus_inst {
 	void *eos_buf;
 	dma_addr_t eos_addr;
 	struct intbuf *dec_eos;
+	struct intbuf *dec_probe;
+	bool dec_probe_queued;
 	wait_queue_head_t reconf_wait;
 	unsigned int subscriptions;
 	int buf_count;

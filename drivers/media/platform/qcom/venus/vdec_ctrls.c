@@ -21,6 +21,7 @@ static int vdec_set_secure(struct venus_inst *inst, bool secure)
 		return -EBUSY;
 
 	venus_helper_free_eos_buf(inst);
+	venus_helper_free_probe_buf(inst);
 
 	/* The CPU cannot map protected memory, so only take buffers from outside. */
 	src_vq->io_modes = secure ? VB2_DMABUF : VB2_MMAP | VB2_DMABUF;

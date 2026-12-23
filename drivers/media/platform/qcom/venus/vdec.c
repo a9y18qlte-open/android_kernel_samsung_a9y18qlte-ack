@@ -1064,6 +1064,13 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
+	if (inst->dec_probe_queued) {
+		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		if (ret)
+			return ret;
+		inst->dec_probe_queued = false;
+	}
+
 	ret = vdec_output_conf(inst);
 	if (ret)
 		return ret;
@@ -1140,6 +1147,11 @@ static int vdec_start_output(struct venus_inst *inst)
 
 	if (inst->codec_state == VENUS_DEC_STATE_INIT ||
 	    inst->codec_state == VENUS_DEC_STATE_CAPTURE_SETUP) {
+		if (IS_V3(inst->core) && inst->codec_state == VENUS_DEC_STATE_INIT) {
+			ret = venus_helper_queue_probe_buf(inst);
+			if (ret)
+				return ret;
+		}
 		ret = venus_helper_process_initial_out_bufs(inst);
 		goto done;
 	}
@@ -1176,6 +1188,12 @@ static int vdec_start_output(struct venus_inst *inst)
 	ret = venus_helper_vb2_start_streaming(inst);
 	if (ret)
 		return ret;
+
+	if (IS_V3(inst->core)) {
+		ret = venus_helper_queue_probe_buf(inst);
+		if (ret)
+			return ret;
+	}
 
 	ret = venus_helper_process_initial_out_bufs(inst);
 	if (ret)
@@ -1242,6 +1260,8 @@ static int vdec_stop_capture(struct venus_inst *inst)
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			inst->dec_probe_queued = false;
 		fallthrough;
 	case VENUS_DEC_STATE_DRAIN:
 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
@@ -1272,11 +1292,15 @@ static int vdec_stop_output(struct venus_inst *inst)
 	case VENUS_DEC_STATE_STOPPED:
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			inst->dec_probe_queued = false;
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
 		break;
 	case VENUS_DEC_STATE_INIT:
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			inst->dec_probe_queued = false;
 		break;
 	default:
 		break;
@@ -1342,6 +1366,7 @@ static void vdec_session_release(struct venus_inst *inst)
 	if (abort)
 		hfi_session_abort(inst);
 
+	inst->dec_probe_queued = false;
 	venus_helper_free_dpb_bufs(inst);
 	venus_pm_load_scale(inst);
 	INIT_LIST_HEAD(&inst->registeredbufs);
@@ -1769,6 +1794,7 @@ static int vdec_close(struct file *file)
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
 	venus_helper_free_eos_buf(inst);
+	venus_helper_free_probe_buf(inst);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
 

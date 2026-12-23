@@ -217,6 +217,68 @@ void venus_helper_free_eos_buf(struct venus_inst *inst)
 }
 EXPORT_SYMBOL_GPL(venus_helper_free_eos_buf);
 
+/*
+ * HFI 3xx firmware reports the size of a stream right away only if the first
+ * input buffer has the headers and a frame. With the headers in a buffer of
+ * their own it waits for an output buffer first, but the client cannot queue
+ * one before it knows the size. Lend the firmware a buffer for that time, it
+ * is taken back with a flush before the real ones are queued.
+ */
+int venus_helper_queue_probe_buf(struct venus_inst *inst)
+{
+	struct intbuf *buf = inst->dec_probe;
+	struct hfi_frame_data fdata = {};
+	int ret;
+
+	if (inst->dec_probe_queued)
+		return 0;
+
+	if (buf && buf->size < inst->output_buf_size) {
+		venus_helper_free_probe_buf(inst);
+		buf = NULL;
+	}
+
+	if (!buf) {
+		buf = kzalloc_obj(*buf);
+		if (!buf)
+			return -ENOMEM;
+
+		buf->type = HFI_BUFFER_OUTPUT;
+		buf->size = PAGE_ALIGN(inst->output_buf_size);
+		ret = intbuf_alloc(inst, buf);
+		if (ret) {
+			kfree(buf);
+			return ret;
+		}
+		inst->dec_probe = buf;
+	}
+
+	fdata.buffer_type = HFI_BUFFER_OUTPUT;
+	fdata.alloc_len = buf->size;
+	fdata.device_addr = buf->da;
+	/* No client buffer or DPB has this tag, so the return is ignored. */
+	fdata.clnt_data = U32_MAX;
+
+	ret = hfi_session_process_buf(inst, &fdata);
+	if (!ret)
+		inst->dec_probe_queued = true;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(venus_helper_queue_probe_buf);
+
+void venus_helper_free_probe_buf(struct venus_inst *inst)
+{
+	if (!inst->dec_probe)
+		return;
+
+	intbuf_free(inst, inst->dec_probe);
+	kfree(inst->dec_probe);
+	inst->dec_probe = NULL;
+	inst->dec_probe_queued = false;
+}
+EXPORT_SYMBOL_GPL(venus_helper_free_probe_buf);
+
 static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
 {
 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
