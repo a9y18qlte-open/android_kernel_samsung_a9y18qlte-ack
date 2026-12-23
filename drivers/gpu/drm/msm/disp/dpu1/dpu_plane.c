@@ -1615,6 +1615,9 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
 		if (rotation & DRM_MODE_ROTATE_90)
 			src_flags |= DPU_SSPP_ROT_90;
 
+		if (msm_framebuffer_is_secure(state->fb))
+			src_flags |= DPU_SSPP_SECURE;
+
 		/* update format */
 		pipe->sspp->ops.setup_format(pipe, fmt, src_flags);
 

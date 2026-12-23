@@ -4,6 +4,9 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_secure_heap.h>
+
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_fourcc.h>
@@ -18,6 +21,9 @@
 struct msm_framebuffer {
 	struct drm_framebuffer base;
 	const struct msm_format *format;
+
+	/* The buffers are in protected memory: */
+	bool secure;
 
 	/* Count of # of attached planes which need dirtyfb: */
 	refcount_t dirtyfb;
@@ -74,8 +80,8 @@ void msm_framebuffer_describe(struct drm_framebuffer *fb, struct seq_file *m)
 int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
 {
 	struct msm_drm_private *priv = fb->dev->dev_private;
-	struct drm_gpuvm *vm = priv->kms->vm;
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
+	struct drm_gpuvm *vm = msm_fb->secure ? priv->kms->secure_vm : priv->kms->vm;
 	int ret, i, n = fb->format->num_planes;
 
 	if (needs_dirtyfb)
@@ -99,8 +105,8 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
 void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
 {
 	struct msm_drm_private *priv = fb->dev->dev_private;
-	struct drm_gpuvm *vm = priv->kms->vm;
 	struct msm_framebuffer *msm_fb = to_msm_framebuffer(fb);
+	struct drm_gpuvm *vm = msm_fb->secure ? priv->kms->secure_vm : priv->kms->vm;
 	int i, n = fb->format->num_planes;
 
 	if (needed_dirtyfb)
@@ -115,6 +121,35 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
 		msm_gem_unpin_iova(fb->obj[i], vm);
 		msm_gem_vma_put(fb->obj[i]);
 	}
+}
+
+bool msm_framebuffer_is_secure(struct drm_framebuffer *fb)
+{
+	return to_msm_framebuffer(fb)->secure;
+}
+
+/* 1 if all the buffers are protected video, 0 if none is, or an error. */
+static int msm_framebuffer_check_secure(struct drm_device *dev, struct drm_gem_object **bos, int n)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	int secure = 0;
+	u32 vmid;
+
+	for (int i = 0; i < n; i++) {
+		if (!drm_gem_is_imported(bos[i]) ||
+		    !qcom_secure_heap_get_table(bos[i]->import_attach->dmabuf, &vmid))
+			continue;
+		if (vmid != QCOM_SCM_VMID_CP_PIXEL)
+			return -EINVAL;
+		secure++;
+	}
+
+	if (!secure)
+		return 0;
+	if (secure != n)
+		return -EINVAL;
+
+	return priv->kms->secure_vm ? 1 : -EOPNOTSUPP;
 }
 
 uint32_t msm_framebuffer_iova(struct drm_framebuffer *fb, int plane)
@@ -196,6 +231,13 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 
 		msm_fb->base.obj[i] = bos[i];
 	}
+
+	ret = msm_framebuffer_check_secure(dev, bos, n);
+	if (ret < 0) {
+		ret = UERR(EINVAL, dev, "Cannot show these protected buffers");
+		goto fail;
+	}
+	msm_fb->secure = ret;
 
 	drm_helper_mode_fill_fb_struct(dev, fb, info, mode_cmd);
 

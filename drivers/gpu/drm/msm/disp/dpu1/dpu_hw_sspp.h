@@ -22,6 +22,7 @@ struct dpu_hw_sspp;
 #define DPU_SSPP_SOURCE_ROTATED_90	BIT(2)
 #define DPU_SSPP_ROT_90			BIT(3)
 #define DPU_SSPP_SOLID_FILL		BIT(4)
+#define DPU_SSPP_SECURE			BIT(5)
 
 /*
  * Component indices

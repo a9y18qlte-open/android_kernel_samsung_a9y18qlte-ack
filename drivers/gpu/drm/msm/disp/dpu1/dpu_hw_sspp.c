@@ -216,6 +216,25 @@ void dpu_hw_sspp_setup_csc10_opmode(struct dpu_hw_sspp *ctx,
 /*
  * Setup source pixel format, flip,
  */
+/* Fetch through the stream for protected memory, one bit per source address. */
+static void dpu_hw_sspp_setup_secure(struct dpu_sw_pipe *pipe, bool secure)
+{
+	struct dpu_hw_sspp *ctx = pipe->sspp;
+	u32 mask, val;
+
+	if (pipe->multirect_index == DPU_SSPP_RECT_SOLO)
+		mask = 0xf;
+	else if (pipe->multirect_index == DPU_SSPP_RECT_0)
+		mask = 0x5;
+	else
+		mask = 0xa;
+
+	val = mask == 0xf ? 0 : DPU_REG_READ(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS) & 0xf & ~mask;
+	if (secure)
+		val |= mask;
+	DPU_REG_WRITE(&ctx->hw, SSPP_SRC_ADDR_SW_STATUS, val);
+}
+
 static void dpu_hw_sspp_setup_format(struct dpu_sw_pipe *pipe,
 		const struct msm_format *fmt, u32 flags)
 {
@@ -258,6 +277,7 @@ static void dpu_hw_sspp_setup_format(struct dpu_sw_pipe *pipe,
 	dpu_hw_setup_format_impl(pipe, fmt, flags, ctx, op_mode_off,
 				 unpack_pat_off, format_off,
 				 ubwc_ctrl_off, ubwc_error_off);
+	dpu_hw_sspp_setup_secure(pipe, flags & DPU_SSPP_SECURE);
 }
 
 void dpu_hw_setup_format_impl(struct dpu_sw_pipe *pipe, const struct msm_format *fmt,

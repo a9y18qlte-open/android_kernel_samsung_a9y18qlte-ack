@@ -12,6 +12,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/pm_opp.h>
 
 #include <drm/drm_crtc.h>
@@ -1142,6 +1143,15 @@ static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms)
 {
 	struct msm_mmu *mmu;
 
+	if (dpu_kms->base.secure_vm) {
+		mmu = to_msm_vm(dpu_kms->base.secure_vm)->mmu;
+		mmu->funcs->detach(mmu);
+		drm_gpuvm_put(dpu_kms->base.secure_vm);
+		dpu_kms->base.secure_vm = NULL;
+	}
+	put_device(dpu_kms->secure_dev);
+	dpu_kms->secure_dev = NULL;
+
 	if (!dpu_kms->base.vm)
 		return;
 
@@ -1153,6 +1163,32 @@ static void _dpu_kms_mmu_destroy(struct dpu_kms *dpu_kms)
 	dpu_kms->base.vm = NULL;
 }
 
+/* Optional: without it only framebuffers in protected memory are refused. */
+static void _dpu_kms_secure_mmu_init(struct dpu_kms *dpu_kms)
+{
+	struct device *mdss_dev = dpu_kms->dev->dev->parent;
+	struct platform_device *pdev = NULL;
+	struct drm_gpuvm *vm;
+	struct device_node *np;
+
+	np = of_get_compatible_child(mdss_dev->of_node, "qcom,sdm660-mdp-secure");
+	if (np && of_device_is_available(np))
+		pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return;
+
+	vm = msm_kms_init_secure_vm(dpu_kms->dev, &pdev->dev);
+	if (IS_ERR(vm)) {
+		DPU_ERROR("no address space for protected planes: %pe\n", vm);
+		put_device(&pdev->dev);
+		return;
+	}
+
+	dpu_kms->secure_dev = &pdev->dev;
+	dpu_kms->base.secure_vm = vm;
+}
+
 static int _dpu_kms_mmu_init(struct dpu_kms *dpu_kms)
 {
 	struct drm_gpuvm *vm;
@@ -1162,6 +1198,8 @@ static int _dpu_kms_mmu_init(struct dpu_kms *dpu_kms)
 		return PTR_ERR(vm);
 
 	dpu_kms->base.vm = vm;
+
+	_dpu_kms_secure_mmu_init(dpu_kms);
 
 	return 0;
 }

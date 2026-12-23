@@ -126,6 +126,8 @@ void msm_gem_vma_put(struct drm_gem_object *obj)
 
 #ifdef CONFIG_DRM_MSM_KMS
 	put_iova_spaces(obj, priv->kms->vm, true, "vma_put");
+	if (priv->kms->secure_vm)
+		put_iova_spaces(obj, priv->kms->secure_vm, true, "vma_put");
 #endif
 }
 
@@ -662,7 +664,7 @@ static bool is_kms_vm(struct drm_gpuvm *vm)
 #ifdef CONFIG_DRM_MSM_KMS
 	struct msm_drm_private *priv = vm->drm->dev_private;
 
-	return priv->kms && (priv->kms->vm == vm);
+	return priv->kms && (priv->kms->vm == vm || priv->kms->secure_vm == vm);
 #else
 	return false;
 #endif

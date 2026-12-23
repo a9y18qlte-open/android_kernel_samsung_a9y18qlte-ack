@@ -216,6 +216,29 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 	return vm;
 }
 
+/* The address space of the stream that fetches from protected memory. */
+struct drm_gpuvm *msm_kms_init_secure_vm(struct drm_device *dev, struct device *secure_dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+	struct drm_gpuvm *vm;
+	struct msm_mmu *mmu;
+
+	mmu = msm_iommu_disp_new(secure_dev, 0);
+	if (IS_ERR(mmu))
+		return ERR_CAST(mmu);
+
+	vm = msm_gem_vm_create(dev, mmu, "mdp_secure",
+			       0x1000, 0x100000000 - 0x1000, true);
+	if (IS_ERR(vm)) {
+		mmu->funcs->destroy(mmu);
+		return vm;
+	}
+
+	msm_mmu_set_fault_handler(mmu, priv->kms, msm_kms_fault_handler);
+
+	return vm;
+}
+
 void msm_drm_kms_unregister(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);

@@ -162,6 +162,9 @@ struct msm_kms {
 	/* mapper-id used to request GEM buffer mapped for scanout: */
 	struct drm_gpuvm *vm;
 
+	/* same for protected buffers, NULL if the display cannot show them: */
+	struct drm_gpuvm *secure_vm;
+
 	/* disp snapshot support */
 	struct kthread_worker *dump_worker;
 	struct kthread_work dump_work;
