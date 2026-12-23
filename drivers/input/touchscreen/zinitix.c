@@ -197,6 +197,7 @@ struct bt541_ts_data {
 	bool in_lpm;
 	bool lpm_from_suspend;
 	bool irq_wake_enabled;
+	bool irq_held;
 	bool is_panel_follower;
 	bool powered;
 	struct drm_panel_follower panel_follower;
@@ -1077,6 +1078,16 @@ static int zinitix_suspend(struct device *dev)
 		} else {
 			zinitix_stop(bt541);
 		}
+
+		/*
+		 * The handler talks to the chip, and the bus sleeps from here
+		 * until after the interrupts are back. A wake interrupt still
+		 * ends suspend while disabled, and runs once we enable it.
+		 */
+		if (bt541->in_lpm) {
+			disable_irq(client->irq);
+			bt541->irq_held = true;
+		}
 	}
 
 	return 0;
@@ -1093,6 +1104,11 @@ static int zinitix_resume(struct device *dev)
 	if (bt541->irq_wake_enabled) {
 		disable_irq_wake(client->irq);
 		bt541->irq_wake_enabled = false;
+	}
+
+	if (bt541->irq_held) {
+		bt541->irq_held = false;
+		enable_irq(client->irq);
 	}
 
 	if (input_device_enabled(bt541->input_dev) &&
