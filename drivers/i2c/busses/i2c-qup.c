@@ -283,6 +283,9 @@ struct qup_i2c_dev {
 	void (*read_rx_fifo)(struct qup_i2c_dev *qup);
 	/* function to write tags in tx fifo for i2c read transfer */
 	void (*write_rx_tags)(struct qup_i2c_dev *qup);
+
+	/* clocks turned off by system suspend, not by runtime PM */
+	bool			sys_suspended;
 };
 
 static irqreturn_t qup_i2c_interrupt(int irq, void *dev)
@@ -1993,15 +1996,24 @@ static int qup_i2c_pm_resume_runtime(struct device *device)
 
 static int qup_i2c_suspend(struct device *device)
 {
-	if (!pm_runtime_suspended(device))
+	struct qup_i2c_dev *qup = dev_get_drvdata(device);
+
+	qup->sys_suspended = !pm_runtime_suspended(device);
+	if (qup->sys_suspended)
 		return qup_i2c_pm_suspend_runtime(device);
 	return 0;
 }
 
 static int qup_i2c_resume(struct device *device)
 {
+	struct qup_i2c_dev *qup = dev_get_drvdata(device);
 	int ret;
 
+	/* The clocks were already off, leave them to runtime PM */
+	if (!qup->sys_suspended)
+		return 0;
+
+	qup->sys_suspended = false;
 	ret = qup_i2c_pm_resume_runtime(device);
 	if (ret)
 		return ret;
