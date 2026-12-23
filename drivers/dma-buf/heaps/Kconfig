@@ -20,3 +20,11 @@ config DMABUF_HEAPS_CMA
 	  Choose this option to enable dma-buf CMA heap. This heap is backed
 	  by the Contiguous Memory Allocator (CMA). If your system has these
 	  regions, you should say Y here.
+
+config DMABUF_HEAPS_QCOM_SECURE
+	bool "Qualcomm content protection DMA-BUF heaps"
+	depends on DMABUF_HEAPS && QCOM_SCM=y
+	help
+	  Choose this option to enable heaps whose memory is assigned to the
+	  content protection VMs of Qualcomm SoCs. TrustZone, the video codec and
+	  the display can use the buffers, the CPU cannot. Needed for Widevine L1.
