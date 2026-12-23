@@ -195,19 +195,27 @@ static int clk_smd_rpm_handoff(const struct clk_smd_rpm *r)
 		.nbytes = cpu_to_le32(sizeof(u32)),
 		.value = cpu_to_le32(r->branch ? 1 : INT_MAX),
 	};
+	struct clk_smd_rpm_req sleep_req = {
+		.key = cpu_to_le32(r->rpm_key),
+		.nbytes = cpu_to_le32(sizeof(u32)),
+		.value = cpu_to_le32(0),
+	};
 
 	ret = qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
 				 r->rpm_res_type, r->rpm_clk_id, &req,
 				 sizeof(req));
 	if (ret)
 		return ret;
-	ret = qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
-				 r->rpm_res_type, r->rpm_clk_id, &req,
-				 sizeof(req));
-	if (ret)
-		return ret;
 
-	return 0;
+	/*
+	 * Nothing drops these votes for a clock that never gets a consumer, so
+	 * keep them out of the sleep set, where they would stop the RPM from
+	 * shutting down the XO. A consumer that needs the clock during sleep
+	 * votes for it when it prepares the clock.
+	 */
+	return qcom_rpm_smd_write(rpmcc_smd_rpm, QCOM_SMD_RPM_SLEEP_STATE,
+				  r->rpm_res_type, r->rpm_clk_id, &sleep_req,
+				  sizeof(sleep_req));
 }
 
 static int clk_smd_rpm_set_rate_active(struct clk_smd_rpm *r,
