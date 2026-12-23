@@ -15,13 +15,18 @@
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/irq_work.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
+
+#include <dt-bindings/interconnect/qcom,rpm-icc.h>
 
 /* OSM, one 8 KiB window per cluster */
 #define OSM_CLUSTER_SIZE		0x2000
@@ -744,11 +749,125 @@ static int osm_cluster_of_cpu(unsigned int cpu)
 	return (hwid >> 8) & 0xff ? 1 : 0;
 }
 
+/*
+ * Lowest DDR bandwidth for a CPU frequency, from the downstream
+ * "mincpubw-cpufreq" maps. An entry applies up to and including its frequency,
+ * the last one also above it.
+ */
+#define OSM_MBPS(mbps)		((u32)((u64)(mbps) * 1048576 / 1000))
+
+struct osm_bw_map {
+	u32 khz;
+	u32 peak_kbps;
+};
+
+static const struct osm_bw_map osm_bw_maps[2][5] = {
+	{	/* pwrcl */
+		{ 633600, OSM_MBPS(762) },
+		{ 1401600, OSM_MBPS(1571) },
+		{ 1881600, OSM_MBPS(2929) },
+	}, {	/* perfcl */
+		{ 1113600, OSM_MBPS(762) },
+		{ 1401600, OSM_MBPS(2086) },
+		{ 1747200, OSM_MBPS(2929) },
+		{ 2150400, OSM_MBPS(3879) },
+		{ 2457600, OSM_MBPS(6881) },
+	},
+};
+
+/* Lower the vote late, so that short dips do not flood the RPM */
+#define OSM_BW_DOWN_DELAY	msecs_to_jiffies(20)
+
+static struct {
+	struct icc_path *path;
+	struct workqueue_struct *wq;
+	struct irq_work irq_work;
+	struct delayed_work work;
+	u32 want[2];
+	u32 cur;
+} osm_bw;
+
+static u32 osm_bw_wanted(void)
+{
+	return max(READ_ONCE(osm_bw.want[0]), READ_ONCE(osm_bw.want[1]));
+}
+
+static void osm_bw_work(struct work_struct *work)
+{
+	u32 bw = osm_bw_wanted();
+
+	if (bw == osm_bw.cur)
+		return;
+	if (!icc_set_bw(osm_bw.path, 0, bw))
+		WRITE_ONCE(osm_bw.cur, bw);
+}
+
+static void osm_bw_irq_work(struct irq_work *work)
+{
+	if (osm_bw_wanted() > READ_ONCE(osm_bw.cur))
+		mod_delayed_work(osm_bw.wq, &osm_bw.work, 0);
+	else
+		queue_delayed_work(osm_bw.wq, &osm_bw.work, OSM_BW_DOWN_DELAY);
+}
+
+/* Called with the runqueue lock held on a fast switch */
+static void osm_bw_update(struct osm_cluster *c, unsigned int index)
+{
+	unsigned int cl = c - osm_drv->cluster;
+	const struct osm_bw_map *map = osm_bw_maps[cl];
+	u32 khz = c->lut[index].freq_khz;
+	unsigned int i = 0;
+
+	if (!osm_bw.path)
+		return;
+
+	while (i < ARRAY_SIZE(osm_bw_maps[0]) - 1 && map[i + 1].khz &&
+	       map[i].khz < khz)
+		i++;
+
+	if (READ_ONCE(osm_bw.want[cl]) == map[i].peak_kbps)
+		return;
+
+	WRITE_ONCE(osm_bw.want[cl], map[i].peak_kbps);
+	irq_work_queue(&osm_bw.irq_work);
+}
+
+static void osm_bw_exit(void *data)
+{
+	irq_work_sync(&osm_bw.irq_work);
+	cancel_delayed_work_sync(&osm_bw.work);
+	destroy_workqueue(osm_bw.wq);
+	memset(&osm_bw, 0, sizeof(osm_bw));
+}
+
+static int osm_bw_init(struct device *dev)
+{
+	struct icc_path *path;
+
+	path = devm_of_icc_get(dev, "cpu-mem");
+	if (IS_ERR_OR_NULL(path))
+		return PTR_ERR_OR_ZERO(path);
+
+	/* The CPUs need no memory while they sleep */
+	icc_set_tag(path, RPM_ACTIVE_TAG);
+
+	osm_bw.wq = alloc_workqueue("osm_bw", WQ_HIGHPRI | WQ_UNBOUND | WQ_FREEZABLE, 1);
+	if (!osm_bw.wq)
+		return -ENOMEM;
+
+	init_irq_work(&osm_bw.irq_work, osm_bw_irq_work);
+	INIT_DELAYED_WORK(&osm_bw.work, osm_bw_work);
+	osm_bw.path = path;
+
+	return devm_add_action_or_reset(dev, osm_bw_exit, NULL);
+}
+
 static int osm_cpufreq_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
 	struct osm_cluster *c = policy->driver_data;
 
 	writel_relaxed(index, c->base + DCVS_PERF_STATE_DESIRED_REG);
+	osm_bw_update(c, index);
 	return 0;
 }
 
@@ -759,6 +878,7 @@ static unsigned int osm_cpufreq_fast_switch(struct cpufreq_policy *policy,
 	unsigned int index = policy->cached_resolved_idx;
 
 	writel_relaxed(index, c->base + DCVS_PERF_STATE_DESIRED_REG);
+	osm_bw_update(c, index);
 	return policy->freq_table[index].frequency;
 }
 
@@ -867,6 +987,10 @@ static int osm_probe(struct platform_device *pdev)
 	if (IS_ERR(drv->gpll0_clk))
 		return dev_err_probe(dev, PTR_ERR(drv->gpll0_clk), "no gpll0 clock\n");
 
+	ret = osm_bw_init(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set up the DDR vote\n");
+
 	for (i = 0; i < 2; i++) {
 		struct osm_cluster *c = &drv->cluster[i];
 
@@ -950,6 +1074,8 @@ register_cpufreq:
 static void osm_remove(struct platform_device *pdev)
 {
 	cpufreq_unregister_driver(&osm_cpufreq_driver);
+	if (osm_bw.path)
+		irq_work_sync(&osm_bw.irq_work);
 	osm_drv = NULL;
 }
 

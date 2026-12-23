@@ -265,6 +265,8 @@
 		      <0x17812000 0x1000>;	/* perfcl L2 SAW */
 		clocks = <&gcc GCC_HMSS_RBCPR_CLK>, <&gcc HMSS_GPLL0_CLK_SRC>;
 		clock-names = "rbcpr", "gpll0";
+		interconnects = <&bimc MASTER_GNOC_BIMC &bimc SLAVE_EBI>;
+		interconnect-names = "cpu-mem";
 	};
 
 	watchdog@17817000 {
