@@ -704,12 +704,16 @@
 			no-map;
 		};
 
+		/*
+		 * FastRPC assigns this whole region to the ADSP at probe, so
+		 * the CPUs must never touch it: neither as CMA pages nor as a
+		 * DMA pool.
+		 */
 		adsp_mem: adsp-region {
-			compatible = "shared-dma-pool";
 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
 			alignment = <0x0 0x400000>;
 			size = <0x0 0x800000>;
-			reusable;
+			no-map;
 		};
 
 		qseecom_mem: qseecom-region@f6800000 {
