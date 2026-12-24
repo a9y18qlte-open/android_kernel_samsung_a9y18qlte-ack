@@ -159,6 +159,8 @@
 /* Keep the receive port even and the transmit port odd, as for SLIMBUS_0..6 */
 #define SLIMBUS_7_RX		154
 #define SLIMBUS_7_TX		155
+/* Not a hardware port, the voice service sends call recordings to it */
+#define VOICE_RECORD_TX		157
 
 #define LPASS_CLK_ID_PRI_MI2S_IBIT	1
 #define LPASS_CLK_ID_PRI_MI2S_EBIT	2

@@ -182,6 +182,7 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 		break;
 	case SLIMBUS_7_RX:
 	case SLIMBUS_7_TX:
+	case VOICE_RECORD_TX:
 		break;
 	default:
 		dev_err(cpu->dev, "unimplemented afe dai\n");
@@ -240,6 +241,7 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 		break;
 	case SLIMBUS_7_RX:
 	case SLIMBUS_7_TX:
+	case VOICE_RECORD_TX:
 		break;
 	default:
 		dev_err(cpu->dev, "unimplemented afe dai\n");

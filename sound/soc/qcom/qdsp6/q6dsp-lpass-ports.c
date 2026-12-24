@@ -154,6 +154,20 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 		.name = "USB_RX",
 	},
 	{
+		.capture = {
+			.stream_name = "Voice Record Capture",
+			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
+				 SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 2,
+			.rate_min = 8000,
+			.rate_max = 48000,
+		},
+		.id = VOICE_RECORD_TX,
+		.name = "VOICE_RECORD_TX",
+	},
+	{
 		.playback = {
 			.stream_name = "HDMI Playback",
 			.rates = SNDRV_PCM_RATE_48000 |
@@ -758,6 +772,9 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 			break;
 		case USB_RX:
 			q6dsp_audio_fe_dais[i].ops = cfg->q6usb_ops;
+			break;
+		case VOICE_RECORD_TX:
+			q6dsp_audio_fe_dais[i].ops = cfg->q6pseudo_ops;
 			break;
 		default:
 			break;
