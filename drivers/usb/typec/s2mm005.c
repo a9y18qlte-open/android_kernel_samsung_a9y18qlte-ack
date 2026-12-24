@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/usb/role.h>
 #include <linux/usb/typec.h>
@@ -32,9 +33,12 @@
 #define S2MM005_RP_LVL_DEFAULT		1
 #define S2MM005_RP_LVL_1_5A		2
 #define S2MM005_RP_LVL_3_0A		3
+#define S2MM005_FUNC_VBUS_CC_SHORT	BIT(29)
+#define S2MM005_FUNC_VBUS_SBU_SHORT	BIT(30)
 
 /* LP_STATE fields */
 #define S2MM005_LP_WATER_DET		BIT(3)
+#define S2MM005_LP_SBU_CHECK_DONE	BIT(9)
 
 /* PD states */
 #define S2MM005_PE_INITIAL_DETACH	0
@@ -63,6 +67,9 @@ struct s2mm005 {
 	struct typec_port *port;
 	struct typec_partner *partner;
 	struct usb_role_switch *role_sw;
+	struct power_supply *psy;
+	bool sink;
+	int current_ua;
 	u8 pd_state;
 };
 
@@ -165,7 +172,43 @@ static enum typec_pwr_opmode s2mm005_get_pwr_opmode(u32 func_state, u8 pd_state)
 	}
 }
 
-static void s2mm005_update_state(struct s2mm005 *s2mm, u32 func_state)
+/*
+ * What the source advertises with its Rp. 0 while that is not certain: before
+ * the SBU check, with VBUS shorted to CC or SBU, and with a PD contract.
+ */
+static int s2mm005_rp_current(u32 func_state, u32 lp_state)
+{
+	u32 rp_lvl = (func_state & S2MM005_FUNC_RP_LVL_MASK) >> S2MM005_FUNC_RP_LVL_SHIFT;
+
+	if (!(lp_state & S2MM005_LP_SBU_CHECK_DONE) ||
+	    func_state & (S2MM005_FUNC_VBUS_CC_SHORT | S2MM005_FUNC_VBUS_SBU_SHORT) ||
+	    (func_state & S2MM005_FUNC_PD_STATE_MASK) == S2MM005_PE_SNK_READY)
+		return 0;
+
+	switch (rp_lvl) {
+	case S2MM005_RP_LVL_DEFAULT:
+		return 500000;
+	case S2MM005_RP_LVL_1_5A:
+		return 1500000;
+	case S2MM005_RP_LVL_3_0A:
+		return 3000000;
+	default:
+		return 0;
+	}
+}
+
+static void s2mm005_update_supply(struct s2mm005 *s2mm, bool sink, int current_ua)
+{
+	if (!sink)
+		current_ua = 0;
+	if (sink == s2mm->sink && current_ua == s2mm->current_ua)
+		return;
+	WRITE_ONCE(s2mm->sink, sink);
+	WRITE_ONCE(s2mm->current_ua, current_ua);
+	power_supply_changed(s2mm->psy);
+}
+
+static void s2mm005_update_state(struct s2mm005 *s2mm, u32 func_state, u32 lp_state)
 {
 	u8 pd_state = func_state & S2MM005_FUNC_PD_STATE_MASK;
 	enum typec_role pwr_role;
@@ -183,6 +226,7 @@ static void s2mm005_update_state(struct s2mm005 *s2mm, u32 func_state)
 		typec_set_pwr_opmode(s2mm->port, TYPEC_PWR_MODE_USB);
 		if (s2mm->role_sw)
 			usb_role_switch_set_role(s2mm->role_sw, USB_ROLE_NONE);
+		s2mm005_update_supply(s2mm, false, 0);
 		s2mm->pd_state = pd_state;
 		return;
 	}
@@ -215,6 +259,8 @@ static void s2mm005_update_state(struct s2mm005 *s2mm, u32 func_state)
 			s2mm->partner = partner;
 	}
 
+	s2mm005_update_supply(s2mm, pwr_role == TYPEC_SINK,
+			      s2mm005_rp_current(func_state, lp_state));
 	s2mm->pd_state = pd_state;
 }
 
@@ -232,6 +278,7 @@ static irqreturn_t s2mm005_irq_thread(int irq, void *data)
 
 	if (lp_state & S2MM005_LP_WATER_DET) {
 		dev_warn(s2mm->dev, "moisture detected on Type-C port\n");
+		s2mm005_update_supply(s2mm, false, 0);
 		s2mm005_int_clear(s2mm);
 		goto out;
 	}
@@ -244,7 +291,7 @@ static irqreturn_t s2mm005_irq_thread(int irq, void *data)
 	s2mm005_read(s2mm, S2MM005_REG_SYNC_STATUS, int_buf, sizeof(int_buf));
 	s2mm005_int_clear(s2mm);
 
-	s2mm005_update_state(s2mm, func_state);
+	s2mm005_update_state(s2mm, func_state, lp_state);
 out:
 	return IRQ_HANDLED;
 }
@@ -291,11 +338,44 @@ static const struct typec_operations s2mm005_ops = {
 	.port_type_set = s2mm005_port_type_set,
 };
 
+static int s2mm005_psy_get_property(struct power_supply *psy,
+				    enum power_supply_property psp,
+				    union power_supply_propval *val)
+{
+	struct s2mm005 *s2mm = power_supply_get_drvdata(psy);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = READ_ONCE(s2mm->sink);
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = READ_ONCE(s2mm->current_ua);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static const enum power_supply_property s2mm005_psy_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+/* Tells the charger what the port advertises; not a charger of its own */
+static const struct power_supply_desc s2mm005_psy_desc = {
+	.name = "s2mm005",
+	.type = POWER_SUPPLY_TYPE_UNKNOWN,
+	.properties = s2mm005_psy_props,
+	.num_properties = ARRAY_SIZE(s2mm005_psy_props),
+	.get_property = s2mm005_psy_get_property,
+};
+
 static int s2mm005_probe(struct i2c_client *i2c)
 {
+	struct power_supply_config psy_cfg = {};
 	struct s2mm005 *s2mm;
 	struct typec_capability cap = {};
-	u8 sw_ver[4], func_buf[4];
+	u8 sw_ver[4], func_buf[4], lp_buf[4];
 	int ret;
 
 	if (!i2c_check_functionality(i2c->adapter, I2C_FUNC_I2C))
@@ -317,6 +397,13 @@ static int s2mm005_probe(struct i2c_client *i2c)
 	dev_info(s2mm->dev, "S2MM005 SW version: %02x.%02x.%02x (boot %02x)\n",
 		 sw_ver[2], sw_ver[1], sw_ver[0], sw_ver[3]);
 
+	psy_cfg.drv_data = s2mm;
+	psy_cfg.fwnode = dev_fwnode(s2mm->dev);
+	s2mm->psy = devm_power_supply_register(s2mm->dev, &s2mm005_psy_desc, &psy_cfg);
+	if (IS_ERR(s2mm->psy))
+		return dev_err_probe(s2mm->dev, PTR_ERR(s2mm->psy),
+				     "failed to register power supply\n");
+
 	s2mm->role_sw = usb_role_switch_get(s2mm->dev);
 	if (IS_ERR(s2mm->role_sw))
 		return dev_err_probe(s2mm->dev, PTR_ERR(s2mm->role_sw),
@@ -337,9 +424,12 @@ static int s2mm005_probe(struct i2c_client *i2c)
 		goto err_role_sw;
 	}
 
-	ret = s2mm005_read(s2mm, S2MM005_REG_FUNC_STATE, func_buf, sizeof(func_buf));
+	ret = s2mm005_read(s2mm, S2MM005_REG_LP_STATE, lp_buf, sizeof(lp_buf));
 	if (ret == 0)
-		s2mm005_update_state(s2mm, le32_to_cpup((__le32 *)func_buf));
+		ret = s2mm005_read(s2mm, S2MM005_REG_FUNC_STATE, func_buf, sizeof(func_buf));
+	if (ret == 0)
+		s2mm005_update_state(s2mm, le32_to_cpup((__le32 *)func_buf),
+				     le32_to_cpup((__le32 *)lp_buf));
 
 	if (i2c->irq > 0) {
 		s2mm005_int_clear(s2mm);
