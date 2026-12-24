@@ -1044,6 +1044,13 @@
 	dai@1 {
 		reg = <1>;
 	};
+
+	/* Compressed audio that the DSP decodes while the CPUs sleep */
+	dai@2 {
+		reg = <2>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
 };
 
 &sound {
@@ -1198,6 +1205,15 @@
 
 		codec {
 			sound-dai = <&btfm 1>;
+		};
+	};
+
+	/* Last, user space expects the PCM devices above at fixed numbers */
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
 		};
 	};
 };
