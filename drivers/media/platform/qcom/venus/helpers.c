@@ -1717,10 +1717,30 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_queue);
 
+/*
+ * Forget the capture buffers which wait for the firmware to drop its reference.
+ * They go back to the client, and would reach the firmware twice if they were
+ * still on this list when the client queues them again.
+ */
+void venus_helper_cancel_delayed_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	if (inst->session_type != VIDC_SESSION_TYPE_DEC)
+		return;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
+}
+EXPORT_SYMBOL_GPL(venus_helper_cancel_delayed_bufs);
+
 void venus_helper_buffers_done(struct venus_inst *inst, unsigned int type,
 			       enum vb2_buffer_state state)
 {
 	struct vb2_v4l2_buffer *buf;
+
+	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		venus_helper_cancel_delayed_bufs(inst);
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		while ((buf = v4l2_m2m_src_buf_remove(inst->m2m_ctx)))
@@ -1796,6 +1816,9 @@ int venus_helper_process_initial_cap_bufs(struct venus_inst *inst)
 	int ret;
 
 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, buf, n) {
+		if (is_buf_refed(inst, &buf->vb))
+			continue;
+
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret) {
 			return_buf_error(inst, &buf->vb);
