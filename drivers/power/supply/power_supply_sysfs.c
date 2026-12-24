@@ -271,6 +271,8 @@ static int power_supply_match_string(const char * const *array, size_t n, const 
 	for (size_t i = 0; i < n; i++) {
 		char buf[32];
 
+		if (!array[i])
+			continue;
 		power_supply_escape_spaces(array[i], buf, sizeof(buf));
 		if (sysfs_streq(buf, s))
 			return i;
@@ -291,6 +293,8 @@ static ssize_t power_supply_show_enum_with_available(
 	for (i = 0; i < label_count; i++) {
 		available = available_values & BIT(i);
 		active = i == value;
+		if (!labels[i])
+			continue;
 		power_supply_escape_spaces(labels[i], escaped_label, sizeof(escaped_label));
 
 		if (available && active) {
