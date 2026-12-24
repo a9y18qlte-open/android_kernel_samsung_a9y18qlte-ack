@@ -13,7 +13,9 @@
  * from 41 C the float voltage drops to 4.15 V and the current to 1300 mA,
  * from 5 C down to 4.15 V and 850 mA, from 15 C down to 850 mA. While the
  * float voltage is reduced, charging waits until the battery is below 4.0 V.
- * Charging is switched with the nCHGEN pin.
+ * Charging is switched with the nCHGEN pin. The buck keeps running while it is
+ * off, so with charge_behaviour set to inhibit-charge the cable powers the
+ * phone and the battery rests.
  *
  * The flash LED (FLED1) is driven over I2C: movie mode for the torch, flash
  * mode with the one-shot timer for the flash. Like the stock operation mode
@@ -170,6 +172,7 @@ struct sm5705_chg {
 	bool awake;
 	bool enabled;
 	bool hold;
+	bool inhibit;
 	enum sm5705_temp_zone zone;
 	struct gpio_desc *enable;
 	u32 float_mv;
@@ -361,7 +364,7 @@ static int sm5705_chg_apply_float(struct sm5705_chg *chg)
 
 static void sm5705_chg_apply_zone(struct sm5705_chg *chg)
 {
-	bool enable = sm5705_zones[chg->zone].charge && !chg->hold;
+	bool enable = sm5705_zones[chg->zone].charge && !chg->hold && !chg->inhibit;
 	int ret;
 
 	if (!enable)
@@ -427,7 +430,7 @@ static bool sm5705_chg_check_temp(struct sm5705_chg *chg)
 		 (chg->zone == SM5705_ZONE_UNKNOWN || !sm5705_zones[chg->zone].reduced))
 		hold = true;
 
-	enable = sm5705_zones[zone].charge && !hold;
+	enable = sm5705_zones[zone].charge && !hold && !chg->inhibit;
 	if (zone == chg->zone && hold == chg->hold && enable == chg->enabled)
 		return false;
 
@@ -820,6 +823,10 @@ static int sm5705_chg_get_property(struct power_supply *psy,
 		else
 			val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = chg->inhibit ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+					     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		return 0;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		r = sm5705_chg_read(chg, SM5705_REG_VBUSCNTL);
 		if (r < 0)
@@ -849,6 +856,32 @@ static int sm5705_chg_get_property(struct power_supply *psy,
 	}
 }
 
+static int sm5705_chg_set_behaviour(struct sm5705_chg *chg, int behaviour)
+{
+	bool inhibit;
+
+	switch (behaviour) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		inhibit = false;
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		inhibit = true;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (inhibit == chg->inhibit)
+		return 0;
+	chg->inhibit = inhibit;
+	dev_info(&chg->client->dev, "charging %s\n", inhibit ? "inhibited" : "allowed");
+	if (inhibit)
+		sm5705_chg_apply_zone(chg);
+	/* Checks the temperature before charging starts again */
+	mod_delayed_work(system_freezable_wq, &chg->work, 0);
+	return 0;
+}
+
 static int sm5705_chg_set_property(struct power_supply *psy,
 				   enum power_supply_property psp,
 				   const union power_supply_propval *val)
@@ -861,6 +894,9 @@ static int sm5705_chg_set_property(struct power_supply *psy,
 
 	mutex_lock(&chg->lock);
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		ret = sm5705_chg_set_behaviour(chg, val->intval);
+		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = sm5705_chg_set_input_ma(chg, val->intval / 1000);
 		break;
@@ -887,7 +923,8 @@ static int sm5705_chg_set_property(struct power_supply *psy,
 static int sm5705_chg_property_is_writeable(struct power_supply *psy,
 					    enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
+	       psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
 	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE ||
 	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
 }
@@ -897,6 +934,7 @@ static const enum power_supply_property sm5705_chg_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
@@ -911,6 +949,8 @@ static const struct power_supply_desc sm5705_chg_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP),
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.get_property = sm5705_chg_get_property,
 	.set_property = sm5705_chg_set_property,
 	.property_is_writeable = sm5705_chg_property_is_writeable,
