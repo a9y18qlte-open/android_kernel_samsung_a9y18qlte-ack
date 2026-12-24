@@ -29,6 +29,9 @@
 #define S2MM005_FUNC_IS_DFP		BIT(26)
 #define S2MM005_FUNC_RP_LVL_MASK	GENMASK(28, 27)
 #define S2MM005_FUNC_RP_LVL_SHIFT	27
+#define S2MM005_RP_LVL_DEFAULT		1
+#define S2MM005_RP_LVL_1_5A		2
+#define S2MM005_RP_LVL_3_0A		3
 
 /* LP_STATE fields */
 #define S2MM005_LP_WATER_DET		BIT(3)
@@ -153,9 +156,9 @@ static enum typec_pwr_opmode s2mm005_get_pwr_opmode(u32 func_state, u8 pd_state)
 	rp_lvl = (func_state & S2MM005_FUNC_RP_LVL_MASK) >>
 		 S2MM005_FUNC_RP_LVL_SHIFT;
 	switch (rp_lvl) {
-	case 1:
+	case S2MM005_RP_LVL_1_5A:
 		return TYPEC_PWR_MODE_1_5A;
-	case 2:
+	case S2MM005_RP_LVL_3_0A:
 		return TYPEC_PWR_MODE_3_0A;
 	default:
 		return TYPEC_PWR_MODE_USB;
