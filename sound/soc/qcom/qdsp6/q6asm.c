@@ -42,6 +42,7 @@
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5
 #define ASM_MEDIA_FMT_MP3			0x00010BE9
 #define ASM_MEDIA_FMT_FLAC			0x00010C16
+#define ASM_MEDIA_FMT_AAC_V2			0x00010DA6
 #define ASM_MEDIA_FMT_WMA_V9			0x00010DA8
 #define ASM_MEDIA_FMT_WMA_V10			0x00010DA7
 #define ASM_DATA_CMD_WRITE_V2			0x00010DAB
@@ -111,6 +112,18 @@ struct asm_flac_fmt_blk_v2 {
 	u32 max_frame_size;
 	u16 sample_size;
 	u16 reserved;
+} __packed;
+
+/* The decoder finds SBR and PS on its own, whatever the object type says */
+#define ASM_AAC_OBJ_TYPE_PS	29
+
+struct asm_aac_fmt_blk_v2 {
+	struct asm_data_cmd_media_fmt_update_v2 fmt_blk;
+	u16 aac_fmt_flag;
+	u16 audio_objype;
+	u16 channel_config;
+	u16 total_size_of_pce_bits;
+	u32 sample_rate;
 } __packed;
 
 struct asm_wmastdv9_fmt_blk_v2 {
@@ -967,6 +980,9 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	case SND_AUDIOCODEC_MP3:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
 		break;
+	case SND_AUDIOCODEC_AAC:
+		open->dec_fmt_id = ASM_MEDIA_FMT_AAC_V2;
+		break;
 	case FORMAT_LINEAR_PCM:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;
 		break;
@@ -1306,6 +1322,35 @@ int q6asm_stream_media_format_block_ape(struct audio_client *ac,
 	return q6asm_ac_send_cmd_sync(ac, pkt);
 }
 EXPORT_SYMBOL_GPL(q6asm_stream_media_format_block_ape);
+
+int q6asm_stream_media_format_block_aac(struct audio_client *ac,
+					uint32_t stream_id,
+					struct q6asm_aac_cfg *cfg)
+{
+	struct asm_aac_fmt_blk_v2 *fmt;
+	struct apr_pkt *pkt;
+	int pkt_size = APR_HDR_SIZE + sizeof(*fmt);
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	fmt = p + APR_HDR_SIZE;
+
+	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+
+	pkt->hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	fmt->fmt_blk.fmt_blk_size = sizeof(*fmt) - sizeof(fmt->fmt_blk);
+
+	fmt->aac_fmt_flag = cfg->fmt;
+	fmt->audio_objype = ASM_AAC_OBJ_TYPE_PS;
+	fmt->channel_config = cfg->num_channels;
+	fmt->sample_rate = cfg->sample_rate;
+
+	return q6asm_ac_send_cmd_sync(ac, pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_stream_media_format_block_aac);
 
 static int q6asm_stream_remove_silence(struct audio_client *ac, uint32_t stream_id,
 				       uint32_t cmd,
