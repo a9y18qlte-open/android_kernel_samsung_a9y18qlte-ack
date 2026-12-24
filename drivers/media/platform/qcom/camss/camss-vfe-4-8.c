@@ -12,6 +12,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/qcom-camss-isp.h>
+#include <linux/workqueue.h>
+#include <media/v4l2-ctrls.h>
 
 #include "camss.h"
 #include "camss-vfe.h"
@@ -29,12 +32,14 @@
 #define VFE_0_GLOBAL_RESET_CMD_DSP	BIT(8)
 #define VFE_0_GLOBAL_RESET_CMD_IDLE_CGC	BIT(9)
 
+#define VFE_0_MODULE_LENS_CGC_OVERRIDE	0x02c
 #define VFE_0_MODULE_COLOR_CGC_OVERRIDE	0x034
 
 #define VFE_0_MODULE_LENS_EN		0x040
 #define VFE_0_MODULE_LENS_EN_DEMUX		BIT(2)
 #define VFE_0_MODULE_LENS_EN_CHROMA_UPSAMPLE	BIT(3)
 
+#define VFE_0_MODULE_LENS_EN_ROLLOFF		BIT(8)
 #define VFE_0_MODULE_LENS_EN_DEMOSAIC		BIT(10)
 #define VFE_0_MODULE_LENS_EN_BLACK_LEVEL	BIT(11)
 
@@ -220,6 +225,7 @@
 #define VFE_0_DEMUX_RIGHT_GAIN_1		0x570
 
 #define VFE_0_BLACK_LEVEL_CFG			0x6b8
+#define VFE_0_ROLLOFF_CFG(n)			(0x6bc + 0x4 * (n))
 #define VFE_0_DEMOSAIC_CFG			0x6f8
 #define VFE_0_DEMOSAIC_WB_GAIN_GB		0x6fc
 #define VFE_0_DEMOSAIC_WB_GAIN_R		0x700
@@ -228,11 +234,14 @@
 #define VFE_0_DEMOSAIC_LAMBDA			0x71c
 #define VFE_0_DEMOSAIC_KERNEL			0x720
 #define VFE_0_COLOR_CORRECT_COEFF(n)		(0x760 + 0x4 * (n))
+#define VFE_0_GAMMA_BANK_SEL			0x798
+#define VFE_0_GAMMA_BANK_SEL_ALL		0x7
 #define VFE_0_CHROMA_ENHANCE(n)			(0x7f4 + 0x4 * (n))
 
 #define VFE_0_DMI_CFG				0xc24
 #define VFE_0_DMI_CFG_AUTO_INC			BIT(8)
 #define VFE_0_DMI_CFG_SEL_GAMMA(ch)		((0xd + (ch)) << 1)
+#define VFE_0_DMI_CFG_SEL_ROLLOFF(bank, t)	(0xe + (bank) * 4 + (t))
 #define VFE_0_DMI_ADDR				0xc28
 #define VFE_0_DMI_DATA_LO			0xc30
 
@@ -279,6 +288,45 @@
 #define MSM_VFE_VFE0_UB_SIZE_RDI (MSM_VFE_VFE0_UB_SIZE / 3)
 #define MSM_VFE_VFE1_UB_SIZE 1535
 #define MSM_VFE_VFE1_UB_SIZE_RDI (MSM_VFE_VFE1_UB_SIZE / 3)
+
+#define VFE_ISP_LSC_UNITY	1024
+
+#define VFE_ISP_DIRTY_REGS	BIT(0)
+#define VFE_ISP_DIRTY_GAMMA	BIT(1)
+#define VFE_ISP_DIRTY_LSC	BIT(2)
+
+struct vfe_isp_cfg {
+	u32 black_level;
+	u32 saturation;
+	u16 wb_gains[3];
+	s32 matrix[3][3];
+	u16 gamma[QCOM_CAMSS_GAMMA_POINTS];
+	u16 lsc[4][QCOM_CAMSS_LSC_NODES];
+	bool lsc_used;
+};
+
+struct vfe_isp {
+	struct vfe_device *vfe;
+	struct v4l2_ctrl_handler ctrls;
+	struct {
+		struct v4l2_ctrl *black_level;
+		struct v4l2_ctrl *wb_gains;
+		struct v4l2_ctrl *matrix;
+		struct v4l2_ctrl *gamma;
+		struct v4l2_ctrl *lsc;
+		struct v4l2_ctrl *saturation;
+	};
+	struct work_struct work;
+	struct vfe_isp_cfg cfg;
+	struct vfe_isp_cfg work_cfg;
+	u32 dirty;
+	u32 gamma_bank;
+	u32 lsc_bank;
+	u32 lsc_grid[9];
+	bool lsc_valid;
+	bool active;
+	bool latching;
+};
 
 static inline void vfe_reg_clr(struct vfe_device *vfe, u32 reg, u32 clr_bits)
 {
@@ -783,22 +831,7 @@ static u32 vfe_pack2(int lo, int hi)
 	return (lo & 0xfff) | (hi & 0xfff) << 16;
 }
 
-static u32 vfe_gamma_point(unsigned int i)
-{
-	unsigned int step = VFE_0_GAMMA_ENTRIES / (ARRAY_SIZE(vfe_gamma_srgb) - 1);
-	unsigned int n = i / step;
-	int a, b;
-
-	if (n >= ARRAY_SIZE(vfe_gamma_srgb) - 1)
-		return VFE_0_GAMMA_MAX;
-
-	a = vfe_gamma_srgb[n];
-	b = vfe_gamma_srgb[n + 1];
-
-	return a + (b - a) * (int)(i % step) / (int)step;
-}
-
-static void vfe_set_gamma(struct vfe_device *vfe)
+static void vfe_isp_write_gamma(struct vfe_device *vfe, const u16 *gamma, u32 bank)
 {
 	unsigned int ch, i;
 
@@ -806,15 +839,16 @@ static void vfe_set_gamma(struct vfe_device *vfe)
 		    VFE_0_MODULE_COLOR_EN_GAMMA);
 
 	for (ch = 0; ch < 3; ch++) {
-		writel(VFE_0_DMI_CFG_AUTO_INC | VFE_0_DMI_CFG_SEL_GAMMA(ch),
+		writel(VFE_0_DMI_CFG_AUTO_INC | VFE_0_DMI_CFG_SEL_GAMMA(ch) | bank,
 		       vfe->base + VFE_0_DMI_CFG);
 		writel(0, vfe->base + VFE_0_DMI_ADDR);
 
 		for (i = 0; i < VFE_0_GAMMA_ENTRIES; i++) {
-			u32 base = vfe_gamma_point(i);
-			u32 delta = vfe_gamma_point(i + 1) - base;
+			u32 base = gamma[i];
+			u32 delta = gamma[i + 1] - base;
 
-			writel(base | delta << 14, vfe->base + VFE_0_DMI_DATA_LO);
+			writel_relaxed(base | (delta & 0x3fff) << 14,
+				       vfe->base + VFE_0_DMI_DATA_LO);
 		}
 	}
 
@@ -824,39 +858,391 @@ static void vfe_set_gamma(struct vfe_device *vfe)
 		    VFE_0_MODULE_COLOR_EN_GAMMA);
 }
 
-static void vfe_set_isp_cfg(struct vfe_device *vfe)
+static void vfe_isp_write_lsc(struct vfe_device *vfe,
+			      const u16 lsc[4][QCOM_CAMSS_LSC_NODES], u32 bank)
 {
-	static const u8 diag[] = { 0, 4, 8 };
-	const u32 black = 64 << 4;
-	unsigned int i;
+	static const u8 pair[2][2] = { { 0, 1 }, { 3, 2 } };
+	unsigned int t, i;
+
+	vfe_reg_set(vfe, VFE_0_MODULE_LENS_CGC_OVERRIDE,
+		    VFE_0_MODULE_LENS_EN_ROLLOFF);
+
+	for (t = 0; t < ARRAY_SIZE(pair); t++) {
+		const u16 *lo = lsc[pair[t][0]];
+		const u16 *hi = lsc[pair[t][1]];
+
+		writel(VFE_0_DMI_CFG_AUTO_INC | VFE_0_DMI_CFG_SEL_ROLLOFF(bank, t),
+		       vfe->base + VFE_0_DMI_CFG);
+		writel(0, vfe->base + VFE_0_DMI_ADDR);
+
+		for (i = 0; i < QCOM_CAMSS_LSC_NODES; i++)
+			writel_relaxed(lo[i] | hi[i] << 13,
+				       vfe->base + VFE_0_DMI_DATA_LO);
+	}
+
+	writel(VFE_0_DMI_CFG_AUTO_INC, vfe->base + VFE_0_DMI_CFG);
+
+	vfe_reg_clr(vfe, VFE_0_MODULE_LENS_CGC_OVERRIDE,
+		    VFE_0_MODULE_LENS_EN_ROLLOFF);
+}
+
+static bool vfe_isp_calc_lsc_grid(struct vfe_isp *isp, u32 width, u32 height)
+{
+	const u32 nx = QCOM_CAMSS_LSC_COLUMNS - 1;
+	const u32 ny = QCOM_CAMSS_LSC_ROWS - 1;
+	int shift;
+
+	width /= 2;
+	height /= 2;
+
+	for (shift = 3; shift >= 0; shift--) {
+		u32 sw = DIV_ROUND_UP(DIV_ROUND_UP(width, nx), 1 << shift);
+		u32 sh = DIV_ROUND_UP(DIV_ROUND_UP(height, ny), 1 << shift);
+		u32 bw = sw << shift;
+		u32 bh = sh << shift;
+		u32 ox = bw * nx - width;
+		u32 oy = bh * ny - height;
+		u32 dx, dy;
+
+		if (sw < 9 || sh < 9 || ox >= bw || oy >= bh)
+			continue;
+
+		ox = (ox + 1) / 2;
+		oy = (oy + 1) / 2;
+		if (bw - ox < 18 || bh - oy < 9 || sw - ox % sw <= 8)
+			continue;
+
+		dx = 0x100000 / sw;
+		dy = 0x100000 / sh;
+
+		isp->lsc_grid[0] = (nx - 1) << 18 | (ny - 1) << 24;
+		isp->lsc_grid[1] = (bw - 1) | (bh - 1) << 16;
+		isp->lsc_grid[2] = (sh - 1) | dy << 12 | (u32)shift << 30;
+		isp->lsc_grid[3] = (sw - 1) | dx << 12;
+		isp->lsc_grid[7] = (oy % sh * dy & 0xfffff) << 12;
+		isp->lsc_grid[8] = ox % sw | (oy % sh) << 12 |
+				   (ox / sw & 7) << 24 | (oy / sh & 7) << 28;
+
+		return true;
+	}
+
+	return false;
+}
+
+static void vfe_isp_write_regs(struct vfe_isp *isp, const struct vfe_isp_cfg *cfg)
+{
+	static const u8 order[3] = { 1, 2, 0 };
+	struct vfe_device *vfe = isp->vfe;
+	u32 black = cfg->black_level << 4;
+	u32 chroma = cfg->saturation * 112 / 128;
+	unsigned int i, j;
 
 	writel_relaxed(vfe_pack2(black, (16384 * 2048) / (16384 - black)),
 		       vfe->base + VFE_0_BLACK_LEVEL_CFG);
 
+	writel_relaxed(vfe_pack2(cfg->wb_gains[1], cfg->wb_gains[2]),
+		       vfe->base + VFE_0_DEMOSAIC_WB_GAIN_GB);
+	writel_relaxed(cfg->wb_gains[0], vfe->base + VFE_0_DEMOSAIC_WB_GAIN_R);
+
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++)
+			writel_relaxed(cfg->matrix[order[i]][order[j]] & 0xfff,
+				       vfe->base + VFE_0_COLOR_CORRECT_COEFF(i * 3 + j));
+
+	writel_relaxed(vfe_pack2(chroma, chroma), vfe->base + VFE_0_CHROMA_ENHANCE(4));
+	writel_relaxed(vfe_pack2(chroma, chroma), vfe->base + VFE_0_CHROMA_ENHANCE(6));
+
+	writel_relaxed(isp->gamma_bank, vfe->base + VFE_0_GAMMA_BANK_SEL);
+
+	writel_relaxed(isp->lsc_grid[0] | isp->lsc_bank << 16,
+		       vfe->base + VFE_0_ROLLOFF_CFG(0));
+	for (i = 1; i < ARRAY_SIZE(isp->lsc_grid); i++)
+		writel_relaxed(isp->lsc_grid[i], vfe->base + VFE_0_ROLLOFF_CFG(i));
+
+	if (isp->lsc_valid && cfg->lsc_used)
+		vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_ROLLOFF);
+	else
+		vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_ROLLOFF);
+}
+
+static void vfe_isp_start(struct vfe_device *vfe, struct vfe_line *line)
+{
+	struct vfe_isp *isp = vfe->isp;
+
 	writel_relaxed(0x3, vfe->base + VFE_0_DEMOSAIC_CFG);
-	writel_relaxed(vfe_pack2(128, 218), vfe->base + VFE_0_DEMOSAIC_WB_GAIN_GB);
-	writel_relaxed(230, vfe->base + VFE_0_DEMOSAIC_WB_GAIN_R);
 	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_WB_OFFSET_GB);
 	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_WB_OFFSET_R);
 	writel_relaxed(0x80008000, vfe->base + VFE_0_DEMOSAIC_LAMBDA);
 	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_KERNEL);
 
-	for (i = 0; i < 13; i++)
-		writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(i));
-	for (i = 0; i < ARRAY_SIZE(diag); i++)
-		writel_relaxed(128, vfe->base + VFE_0_COLOR_CORRECT_COEFF(diag[i]));
+	writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(9));
+	writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(10));
+	writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(11));
+	writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(12));
 
-	vfe_set_gamma(vfe);
-
-	writel_relaxed(77, vfe->base + VFE_0_CHROMA_ENHANCE(0));
-	writel_relaxed(150, vfe->base + VFE_0_CHROMA_ENHANCE(1));
-	writel_relaxed(29, vfe->base + VFE_0_CHROMA_ENHANCE(2));
-	writel_relaxed(0, vfe->base + VFE_0_CHROMA_ENHANCE(3));
-	writel_relaxed(vfe_pack2(128, 128), vfe->base + VFE_0_CHROMA_ENHANCE(4));
+	writel_relaxed(66, vfe->base + VFE_0_CHROMA_ENHANCE(0));
+	writel_relaxed(129, vfe->base + VFE_0_CHROMA_ENHANCE(1));
+	writel_relaxed(25, vfe->base + VFE_0_CHROMA_ENHANCE(2));
+	writel_relaxed(16, vfe->base + VFE_0_CHROMA_ENHANCE(3));
 	writel_relaxed(vfe_pack2(-86, -86), vfe->base + VFE_0_CHROMA_ENHANCE(5));
-	writel_relaxed(vfe_pack2(128, 128), vfe->base + VFE_0_CHROMA_ENHANCE(6));
 	writel_relaxed(vfe_pack2(-42, -42), vfe->base + VFE_0_CHROMA_ENHANCE(7));
 	writel_relaxed(128 | 128 << 16, vfe->base + VFE_0_CHROMA_ENHANCE(8));
+
+	isp->gamma_bank = 0;
+	isp->lsc_bank = 0;
+	isp->lsc_valid = vfe_isp_calc_lsc_grid(isp,
+					       line->fmt[MSM_VFE_PAD_SINK].width,
+					       line->fmt[MSM_VFE_PAD_SINK].height);
+
+	vfe_isp_write_gamma(vfe, isp->cfg.gamma, 0);
+	vfe_isp_write_lsc(vfe, isp->cfg.lsc, 0);
+	vfe_isp_write_regs(isp, &isp->cfg);
+
+	isp->dirty = 0;
+	isp->latching = true;
+	isp->active = true;
+}
+
+static void vfe_isp_work(struct work_struct *work)
+{
+	struct vfe_isp *isp = container_of(work, struct vfe_isp, work);
+	struct vfe_device *vfe = isp->vfe;
+	struct vfe_isp_cfg *cfg = &isp->work_cfg;
+	unsigned long flags;
+	u32 dirty;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (!isp->active || isp->latching || !isp->dirty) {
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return;
+	}
+	*cfg = isp->cfg;
+	dirty = isp->dirty;
+	isp->dirty = 0;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (dirty & VFE_ISP_DIRTY_GAMMA) {
+		isp->gamma_bank ^= VFE_0_GAMMA_BANK_SEL_ALL;
+		vfe_isp_write_gamma(vfe, cfg->gamma, isp->gamma_bank & 1);
+	}
+
+	if (dirty & VFE_ISP_DIRTY_LSC) {
+		isp->lsc_bank ^= 1;
+		vfe_isp_write_lsc(vfe, cfg->lsc, isp->lsc_bank);
+	}
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (isp->active) {
+		vfe_isp_write_regs(isp, cfg);
+		isp->latching = true;
+		vfe_reg_update(vfe, VFE_LINE_PIX);
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+static void vfe_isp_reg_update(struct vfe_isp *isp)
+{
+	struct vfe_device *vfe = isp->vfe;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	isp->latching = false;
+	if (isp->active && isp->dirty)
+		queue_work(system_highpri_wq, &isp->work);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+static int vfe_isp_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_isp *isp = container_of(ctrl->handler, struct vfe_isp, ctrls);
+	struct vfe_device *vfe = isp->vfe;
+	struct vfe_isp_cfg *cfg = &isp->cfg;
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	cfg->black_level = isp->black_level->val;
+	cfg->saturation = isp->saturation->val;
+	memcpy(cfg->wb_gains, isp->wb_gains->p_new.p_u16, sizeof(cfg->wb_gains));
+	memcpy(cfg->matrix, isp->matrix->p_new.p_s32, sizeof(cfg->matrix));
+	isp->dirty |= VFE_ISP_DIRTY_REGS;
+
+	if (memcmp(cfg->gamma, isp->gamma->p_new.p_u16, sizeof(cfg->gamma))) {
+		memcpy(cfg->gamma, isp->gamma->p_new.p_u16, sizeof(cfg->gamma));
+		isp->dirty |= VFE_ISP_DIRTY_GAMMA;
+	}
+
+	if (memcmp(cfg->lsc, isp->lsc->p_new.p_u16, sizeof(cfg->lsc))) {
+		memcpy(cfg->lsc, isp->lsc->p_new.p_u16, sizeof(cfg->lsc));
+		isp->dirty |= VFE_ISP_DIRTY_LSC;
+		cfg->lsc_used = false;
+		for (i = 0; i < ARRAY_SIZE(cfg->lsc) * QCOM_CAMSS_LSC_NODES; i++)
+			cfg->lsc_used |= isp->lsc->p_new.p_u16[i] != VFE_ISP_LSC_UNITY;
+	}
+
+	if (isp->active)
+		queue_work(system_highpri_wq, &isp->work);
+
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops vfe_isp_ctrl_ops = {
+	.s_ctrl = vfe_isp_s_ctrl,
+};
+
+static void vfe_isp_matrix_init(const struct v4l2_ctrl *ctrl, u32 from_idx,
+				union v4l2_ctrl_ptr ptr)
+{
+	u32 i;
+
+	for (i = from_idx; i < ctrl->elems; i++)
+		ptr.p_s32[i] = i % 4 ? 0 : 128;
+}
+
+static const struct v4l2_ctrl_type_ops vfe_isp_matrix_type_ops = {
+	.equal = v4l2_ctrl_type_op_equal,
+	.init = vfe_isp_matrix_init,
+	.log = v4l2_ctrl_type_op_log,
+	.validate = v4l2_ctrl_type_op_validate,
+};
+
+static void vfe_isp_gamma_init(const struct v4l2_ctrl *ctrl, u32 from_idx,
+			       union v4l2_ctrl_ptr ptr)
+{
+	const unsigned int step = (QCOM_CAMSS_GAMMA_POINTS - 1) /
+				  (ARRAY_SIZE(vfe_gamma_srgb) - 1);
+	u32 i;
+
+	for (i = from_idx; i < ctrl->elems; i++) {
+		unsigned int n = i / step;
+		int a = vfe_gamma_srgb[n];
+		int b = i % step ? vfe_gamma_srgb[n + 1] : a;
+
+		ptr.p_u16[i] = a + (b - a) * (int)(i % step) / (int)step;
+	}
+}
+
+static const struct v4l2_ctrl_type_ops vfe_isp_gamma_type_ops = {
+	.equal = v4l2_ctrl_type_op_equal,
+	.init = vfe_isp_gamma_init,
+	.log = v4l2_ctrl_type_op_log,
+	.validate = v4l2_ctrl_type_op_validate,
+};
+
+static const struct v4l2_ctrl_config vfe_isp_black_level_cfg = {
+	.ops = &vfe_isp_ctrl_ops,
+	.id = V4L2_CID_QCOM_CAMSS_BLACK_LEVEL,
+	.name = "Black Level",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.max = 255,
+	.step = 1,
+	.def = 64,
+};
+
+static const struct v4l2_ctrl_config vfe_isp_wb_gains_cfg = {
+	.ops = &vfe_isp_ctrl_ops,
+	.id = V4L2_CID_QCOM_CAMSS_WB_GAINS,
+	.name = "White Balance Gains",
+	.type = V4L2_CTRL_TYPE_U16,
+	.max = 4095,
+	.step = 1,
+	.def = 128,
+	.dims = { 3 },
+};
+
+static const struct v4l2_ctrl_config vfe_isp_matrix_cfg = {
+	.ops = &vfe_isp_ctrl_ops,
+	.type_ops = &vfe_isp_matrix_type_ops,
+	.id = V4L2_CID_QCOM_CAMSS_COLOR_MATRIX,
+	.name = "Color Correction Matrix",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.min = -2048,
+	.max = 2047,
+	.step = 1,
+	.dims = { 3, 3 },
+};
+
+static const struct v4l2_ctrl_config vfe_isp_gamma_cfg = {
+	.ops = &vfe_isp_ctrl_ops,
+	.type_ops = &vfe_isp_gamma_type_ops,
+	.id = V4L2_CID_QCOM_CAMSS_GAMMA,
+	.name = "Gamma Curve",
+	.type = V4L2_CTRL_TYPE_U16,
+	.max = VFE_0_GAMMA_MAX,
+	.step = 1,
+	.dims = { QCOM_CAMSS_GAMMA_POINTS },
+};
+
+static const struct v4l2_ctrl_config vfe_isp_lsc_cfg = {
+	.ops = &vfe_isp_ctrl_ops,
+	.id = V4L2_CID_QCOM_CAMSS_LENS_SHADING,
+	.name = "Lens Shading Gains",
+	.type = V4L2_CTRL_TYPE_U16,
+	.min = VFE_ISP_LSC_UNITY,
+	.max = 0x1fff,
+	.step = 1,
+	.def = VFE_ISP_LSC_UNITY,
+	.dims = { 4, QCOM_CAMSS_LSC_NODES },
+};
+
+static int vfe_isp_init_controls(struct vfe_device *vfe, struct v4l2_subdev *sd)
+{
+	struct v4l2_ctrl_handler *hdl;
+	struct vfe_isp *isp;
+	int ret;
+
+	isp = devm_kzalloc(vfe->camss->dev, sizeof(*isp), GFP_KERNEL);
+	if (!isp)
+		return -ENOMEM;
+
+	isp->vfe = vfe;
+	INIT_WORK(&isp->work, vfe_isp_work);
+
+	hdl = &isp->ctrls;
+	v4l2_ctrl_handler_init(hdl, 6);
+	isp->black_level = v4l2_ctrl_new_custom(hdl, &vfe_isp_black_level_cfg, NULL);
+	isp->wb_gains = v4l2_ctrl_new_custom(hdl, &vfe_isp_wb_gains_cfg, NULL);
+	isp->matrix = v4l2_ctrl_new_custom(hdl, &vfe_isp_matrix_cfg, NULL);
+	isp->gamma = v4l2_ctrl_new_custom(hdl, &vfe_isp_gamma_cfg, NULL);
+	isp->lsc = v4l2_ctrl_new_custom(hdl, &vfe_isp_lsc_cfg, NULL);
+	isp->saturation = v4l2_ctrl_new_std(hdl, &vfe_isp_ctrl_ops,
+					    V4L2_CID_SATURATION, 0, 511, 1, 128);
+	if (hdl->error) {
+		ret = hdl->error;
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+
+	v4l2_ctrl_cluster(6, &isp->black_level);
+
+	ret = v4l2_ctrl_handler_setup(hdl);
+	if (ret) {
+		v4l2_ctrl_handler_free(hdl);
+		return ret;
+	}
+
+	vfe->isp = isp;
+	sd->ctrl_handler = hdl;
+
+	return 0;
+}
+
+static int vfe_4_8_disable(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	unsigned long flags;
+
+	if (line->id == VFE_LINE_PIX) {
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		vfe->isp->active = false;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		cancel_work_sync(&vfe->isp->work);
+	}
+
+	return vfe_gen1_disable(line);
 }
 
 static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
@@ -884,7 +1270,7 @@ static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 		writel_relaxed(val, vfe->base + VFE_0_DEMUX_RIGHT_GAIN_1);
 		writel_relaxed(bayer_even[pattern], vfe->base + VFE_0_DEMUX_EVEN_CFG);
 		writel_relaxed(bayer_odd[pattern], vfe->base + VFE_0_DEMUX_ODD_CFG);
-		vfe_set_isp_cfg(vfe);
+		vfe_isp_start(vfe, line);
 		return;
 	}
 
@@ -1107,6 +1493,8 @@ static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 		val_lens = VFE_0_MODULE_LENS_EN_DEMUX |
 			   VFE_0_MODULE_LENS_EN_DEMOSAIC |
 			   VFE_0_MODULE_LENS_EN_BLACK_LEVEL;
+		if (!enable)
+			val_lens |= VFE_0_MODULE_LENS_EN_ROLLOFF;
 		val_color = VFE_0_MODULE_COLOR_EN_COLOR_CORRECT |
 			    VFE_0_MODULE_COLOR_EN_GAMMA |
 			    VFE_0_MODULE_COLOR_EN_CHROMA_ENHANCE;
@@ -1169,6 +1557,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
 		if (value0 & VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(i))
 			vfe->isr_ops.reg_update(vfe, i);
+
+	if (value0 & VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(VFE_LINE_PIX))
+		vfe_isp_reg_update(vfe->isp);
 
 	if (value0 & VFE_0_IRQ_STATUS_0_CAMIF_SOF)
 		vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
@@ -1326,7 +1717,8 @@ const struct vfe_hw_ops vfe_ops_4_8 = {
 	.reg_update_clear = vfe_reg_update_clear,
 	.reg_update = vfe_reg_update,
 	.subdev_init = vfe_subdev_init,
-	.vfe_disable = vfe_gen1_disable,
+	.init_controls = vfe_isp_init_controls,
+	.vfe_disable = vfe_4_8_disable,
 	.vfe_enable = vfe_gen1_enable,
 	.vfe_halt = vfe_gen1_halt,
 	.violation_read = vfe_violation_read,

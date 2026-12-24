@@ -2148,6 +2148,14 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 			goto error_init;
 		}
 
+		if (i == VFE_LINE_PIX && vfe->res->hw_ops->init_controls) {
+			ret = vfe->res->hw_ops->init_controls(vfe, sd);
+			if (ret < 0) {
+				dev_err(dev, "Failed to init controls: %d\n", ret);
+				goto error_init;
+			}
+		}
+
 		pads[MSM_VFE_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
 		pads[MSM_VFE_PAD_SRC].flags = MEDIA_PAD_FL_SOURCE;
 
@@ -2209,6 +2217,7 @@ error_reg_video:
 
 error_reg_subdev:
 	media_entity_cleanup(&sd->entity);
+	v4l2_ctrl_handler_free(sd->ctrl_handler);
 
 error_init:
 	for (i--; i >= 0; i--) {
@@ -2218,6 +2227,7 @@ error_init:
 		msm_video_unregister(video_out);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
+		v4l2_ctrl_handler_free(sd->ctrl_handler);
 	}
 
 	return ret;
@@ -2241,6 +2251,7 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 		msm_video_unregister(video_out);
 		v4l2_device_unregister_subdev(sd);
 		media_entity_cleanup(&sd->entity);
+		v4l2_ctrl_handler_free(sd->ctrl_handler);
 	}
 }
 

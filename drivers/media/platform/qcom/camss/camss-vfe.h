@@ -97,6 +97,7 @@ struct vfe_line {
 };
 
 struct vfe_device;
+struct vfe_isp;
 
 struct vfe_hw_ops {
 	void (*enable_irq)(struct vfe_device *vfe);
@@ -110,6 +111,7 @@ struct vfe_hw_ops {
 	void (*reg_update_clear)(struct vfe_device *vfe,
 				 enum vfe_line_id line_id);
 	void (*subdev_init)(struct device *dev, struct vfe_device *vfe);
+	int (*init_controls)(struct vfe_device *vfe, struct v4l2_subdev *sd);
 	int (*vfe_disable)(struct vfe_line *line);
 	int (*vfe_enable)(struct vfe_line *line);
 	int (*vfe_halt)(struct vfe_device *vfe);
@@ -165,6 +167,7 @@ struct vfe_device {
 	u8 was_streaming;
 	const struct vfe_subdev_resources *res;
 	const struct vfe_hw_ops_gen1 *ops_gen1;
+	struct vfe_isp *isp;
 	struct vfe_isr_ops isr_ops;
 	struct camss_video_ops video_ops;
 	struct device *genpd;
