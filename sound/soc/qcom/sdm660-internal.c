@@ -653,12 +653,44 @@ static int samsung_jack_parse(struct device *dev, struct sdm660_int_snd_data *da
 	return 0;
 }
 
+/*
+ * The DSP plays compressed streams on its own while the system is suspended.
+ * Keep the path from the front end to the outputs powered for it. The DAI
+ * widgets of a running stream are DAPM endpoints as well, so they need the
+ * flag just like the output pins.
+ */
+static const char * const offload_outputs[] = {
+	"EAR", "HPH_L", "HPH_R", "Spkr OUT",
+};
+
+static void sdm660_int_offload_ignore_suspend(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dapm_widget *w;
+	struct snd_soc_dai *dai;
+	int i;
+
+	for_each_card_widgets(card, w)
+		if (match_string(offload_outputs, ARRAY_SIZE(offload_outputs), w->name) >= 0)
+			w->ignore_suspend = 1;
+
+	for_each_card_rtds(card, rtd) {
+		for_each_rtd_dais(rtd, i, dai) {
+			w = snd_soc_dai_get_widget_playback(dai);
+			if (w)
+				w->ignore_suspend = 1;
+		}
+	}
+}
+
 static int snd_sdm660_int_late_probe(struct snd_soc_card *card)
 {
 	struct sdm660_int_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct samsung_jack *sj = data->sjack;
 	struct device *dev = card->dev;
 	int ret;
+
+	sdm660_int_offload_ignore_suspend(card);
 
 	if (!sj)
 		return 0;
