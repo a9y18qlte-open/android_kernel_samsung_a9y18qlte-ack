@@ -1445,6 +1445,9 @@
 			pinctrl-names = "default";
 			pinctrl-0 = <&charger_int_default>, <&charger_en_default>;
 			enable-gpios = <&tlmm 63 GPIO_ACTIVE_LOW>;
+			/* Charger thermistor */
+			io-channels = <&pm660_adc ADC5_AMUX_THM2_100K_PU>;
+			io-channel-names = "temp";
 			wakeup-source;
 
 			led {
