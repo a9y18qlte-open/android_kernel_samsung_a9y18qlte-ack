@@ -248,7 +248,6 @@ static int vfe_enable_output(struct vfe_line *line)
 		vfe->ops_gen1->wm_enable(vfe, output->wm_idx[0], 1);
 		vfe->ops_gen1->bus_reload_wm(vfe, output->wm_idx[0]);
 	} else {
-		ub_size /= output->wm_num;
 		for (i = 0; i < output->wm_num; i++) {
 			vfe->ops_gen1->set_cgc_override(vfe, output->wm_idx[i], 1);
 			vfe->ops_gen1->wm_set_subsample(vfe, output->wm_idx[i]);
