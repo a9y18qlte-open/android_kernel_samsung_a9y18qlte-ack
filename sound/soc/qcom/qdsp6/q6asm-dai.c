@@ -948,6 +948,9 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	prtd->pcm_count = runtime->fragment_size;
 	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
 	prtd->bits_per_sample = 16;
+	if (params->codec.id == SND_AUDIOCODEC_FLAC &&
+	    params->codec.options.flac_d.sample_size > 16)
+		prtd->bits_per_sample = 24;
 
 	if (dir == SND_COMPRESS_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id, params->codec.id,
@@ -1214,6 +1217,7 @@ static int q6asm_dai_compr_get_codec_caps(struct snd_soc_component *component,
 	switch (codec->codec) {
 	case SND_AUDIOCODEC_MP3:
 	case SND_AUDIOCODEC_AAC:
+	case SND_AUDIOCODEC_FLAC:
 		*codec = q6asm_compr_caps;
 		break;
 	default:
