@@ -1026,11 +1026,11 @@ static const struct camss_subdev_resources vfe_res_660[] = {
 		.reg = { "vfe0" },
 		.interrupt = { "vfe0" },
 		.vfe = {
-			.line_num = 3,
+			.line_num = 4,
 			.has_pd = true,
 			.hw_ops = &vfe_ops_4_8,
 			.formats_rdi = &vfe_formats_rdi_8x96,
-			.formats_pix = &vfe_formats_pix_8x96
+			.formats_pix = &vfe_formats_pix_660
 		}
 	},
 
@@ -1054,11 +1054,11 @@ static const struct camss_subdev_resources vfe_res_660[] = {
 		.reg = { "vfe1" },
 		.interrupt = { "vfe1" },
 		.vfe = {
-			.line_num = 3,
+			.line_num = 4,
 			.has_pd = true,
 			.hw_ops = &vfe_ops_4_8,
 			.formats_rdi = &vfe_formats_rdi_8x96,
-			.formats_pix = &vfe_formats_pix_8x96
+			.formats_pix = &vfe_formats_pix_660
 		}
 	}
 };

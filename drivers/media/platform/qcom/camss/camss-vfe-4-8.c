@@ -29,9 +29,19 @@
 #define VFE_0_GLOBAL_RESET_CMD_DSP	BIT(8)
 #define VFE_0_GLOBAL_RESET_CMD_IDLE_CGC	BIT(9)
 
+#define VFE_0_MODULE_COLOR_CGC_OVERRIDE	0x034
+
 #define VFE_0_MODULE_LENS_EN		0x040
 #define VFE_0_MODULE_LENS_EN_DEMUX		BIT(2)
 #define VFE_0_MODULE_LENS_EN_CHROMA_UPSAMPLE	BIT(3)
+
+#define VFE_0_MODULE_LENS_EN_DEMOSAIC		BIT(10)
+#define VFE_0_MODULE_LENS_EN_BLACK_LEVEL	BIT(11)
+
+#define VFE_0_MODULE_COLOR_EN		0x048
+#define VFE_0_MODULE_COLOR_EN_COLOR_CORRECT	BIT(1)
+#define VFE_0_MODULE_COLOR_EN_GAMMA		BIT(3)
+#define VFE_0_MODULE_COLOR_EN_CHROMA_ENHANCE	BIT(5)
 
 #define VFE_0_MODULE_ZOOM_EN		0x04c
 #define VFE_0_MODULE_ZOOM_EN_SCALE_ENC		BIT(1)
@@ -203,6 +213,31 @@
 #define VFE_0_DEMUX_ODD_CFG_PATTERN_YVYU	0xac9c
 #define VFE_0_DEMUX_ODD_CFG_PATTERN_UYVY	0xc9ca
 #define VFE_0_DEMUX_ODD_CFG_PATTERN_VYUY	0xcac9
+
+#define VFE_0_DEMUX_CFG_PERIOD_BAYER		0x1
+#define VFE_0_DEMUX_GAIN_BAYER10		(0x400 | 0x400 << 16)
+#define VFE_0_DEMUX_RIGHT_GAIN_0		0x56c
+#define VFE_0_DEMUX_RIGHT_GAIN_1		0x570
+
+#define VFE_0_BLACK_LEVEL_CFG			0x6b8
+#define VFE_0_DEMOSAIC_CFG			0x6f8
+#define VFE_0_DEMOSAIC_WB_GAIN_GB		0x6fc
+#define VFE_0_DEMOSAIC_WB_GAIN_R		0x700
+#define VFE_0_DEMOSAIC_WB_OFFSET_GB		0x704
+#define VFE_0_DEMOSAIC_WB_OFFSET_R		0x708
+#define VFE_0_DEMOSAIC_LAMBDA			0x71c
+#define VFE_0_DEMOSAIC_KERNEL			0x720
+#define VFE_0_COLOR_CORRECT_COEFF(n)		(0x760 + 0x4 * (n))
+#define VFE_0_CHROMA_ENHANCE(n)			(0x7f4 + 0x4 * (n))
+
+#define VFE_0_DMI_CFG				0xc24
+#define VFE_0_DMI_CFG_AUTO_INC			BIT(8)
+#define VFE_0_DMI_CFG_SEL_GAMMA(ch)		((0xd + (ch)) << 1)
+#define VFE_0_DMI_ADDR				0xc28
+#define VFE_0_DMI_DATA_LO			0xc30
+
+#define VFE_0_GAMMA_ENTRIES			512
+#define VFE_0_GAMMA_MAX				0x3fff
 
 #define VFE_0_SCALE_ENC_Y_CFG			0x91c
 #define VFE_0_SCALE_ENC_Y_H_IMAGE_SIZE		0x920
@@ -715,17 +750,143 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	vfe_reg_set(vfe, VFE_0_IRQ_MASK_1, irq_en1);
 }
 
+static const u16 vfe_gamma_srgb[] = {
+	0, 2154, 3177, 3928, 4543, 5074, 5545, 5973,
+	6366, 6732, 7074, 7397, 7704, 7995, 8274, 8542,
+	8799, 9047, 9287, 9519, 9744, 9963, 10176, 10383,
+	10585, 10782, 10974, 11162, 11347, 11527, 11704, 11877,
+	12047, 12214, 12379, 12540, 12699, 12855, 13009, 13160,
+	13309, 13456, 13601, 13744, 13885, 14024, 14161, 14297,
+	14431, 14563, 14694, 14823, 14951, 15077, 15202, 15325,
+	15448, 15569, 15688, 15807, 15924, 16041, 16156, 16270,
+	16383,
+};
+
+static int vfe_bayer_pattern(u32 code)
+{
+	switch (code) {
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return 0;
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+		return 1;
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+		return 2;
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+		return 3;
+	default:
+		return -1;
+	}
+}
+
+static u32 vfe_pack2(int lo, int hi)
+{
+	return (lo & 0xfff) | (hi & 0xfff) << 16;
+}
+
+static u32 vfe_gamma_point(unsigned int i)
+{
+	unsigned int step = VFE_0_GAMMA_ENTRIES / (ARRAY_SIZE(vfe_gamma_srgb) - 1);
+	unsigned int n = i / step;
+	int a, b;
+
+	if (n >= ARRAY_SIZE(vfe_gamma_srgb) - 1)
+		return VFE_0_GAMMA_MAX;
+
+	a = vfe_gamma_srgb[n];
+	b = vfe_gamma_srgb[n + 1];
+
+	return a + (b - a) * (int)(i % step) / (int)step;
+}
+
+static void vfe_set_gamma(struct vfe_device *vfe)
+{
+	unsigned int ch, i;
+
+	vfe_reg_set(vfe, VFE_0_MODULE_COLOR_CGC_OVERRIDE,
+		    VFE_0_MODULE_COLOR_EN_GAMMA);
+
+	for (ch = 0; ch < 3; ch++) {
+		writel(VFE_0_DMI_CFG_AUTO_INC | VFE_0_DMI_CFG_SEL_GAMMA(ch),
+		       vfe->base + VFE_0_DMI_CFG);
+		writel(0, vfe->base + VFE_0_DMI_ADDR);
+
+		for (i = 0; i < VFE_0_GAMMA_ENTRIES; i++) {
+			u32 base = vfe_gamma_point(i);
+			u32 delta = vfe_gamma_point(i + 1) - base;
+
+			writel(base | delta << 14, vfe->base + VFE_0_DMI_DATA_LO);
+		}
+	}
+
+	writel(VFE_0_DMI_CFG_AUTO_INC, vfe->base + VFE_0_DMI_CFG);
+
+	vfe_reg_clr(vfe, VFE_0_MODULE_COLOR_CGC_OVERRIDE,
+		    VFE_0_MODULE_COLOR_EN_GAMMA);
+}
+
+static void vfe_set_isp_cfg(struct vfe_device *vfe)
+{
+	static const u8 diag[] = { 0, 4, 8 };
+	const u32 black = 64 << 4;
+	unsigned int i;
+
+	writel_relaxed(vfe_pack2(black, (16384 * 2048) / (16384 - black)),
+		       vfe->base + VFE_0_BLACK_LEVEL_CFG);
+
+	writel_relaxed(0x3, vfe->base + VFE_0_DEMOSAIC_CFG);
+	writel_relaxed(vfe_pack2(128, 218), vfe->base + VFE_0_DEMOSAIC_WB_GAIN_GB);
+	writel_relaxed(230, vfe->base + VFE_0_DEMOSAIC_WB_GAIN_R);
+	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_WB_OFFSET_GB);
+	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_WB_OFFSET_R);
+	writel_relaxed(0x80008000, vfe->base + VFE_0_DEMOSAIC_LAMBDA);
+	writel_relaxed(0, vfe->base + VFE_0_DEMOSAIC_KERNEL);
+
+	for (i = 0; i < 13; i++)
+		writel_relaxed(0, vfe->base + VFE_0_COLOR_CORRECT_COEFF(i));
+	for (i = 0; i < ARRAY_SIZE(diag); i++)
+		writel_relaxed(128, vfe->base + VFE_0_COLOR_CORRECT_COEFF(diag[i]));
+
+	vfe_set_gamma(vfe);
+
+	writel_relaxed(77, vfe->base + VFE_0_CHROMA_ENHANCE(0));
+	writel_relaxed(150, vfe->base + VFE_0_CHROMA_ENHANCE(1));
+	writel_relaxed(29, vfe->base + VFE_0_CHROMA_ENHANCE(2));
+	writel_relaxed(0, vfe->base + VFE_0_CHROMA_ENHANCE(3));
+	writel_relaxed(vfe_pack2(128, 128), vfe->base + VFE_0_CHROMA_ENHANCE(4));
+	writel_relaxed(vfe_pack2(-86, -86), vfe->base + VFE_0_CHROMA_ENHANCE(5));
+	writel_relaxed(vfe_pack2(128, 128), vfe->base + VFE_0_CHROMA_ENHANCE(6));
+	writel_relaxed(vfe_pack2(-42, -42), vfe->base + VFE_0_CHROMA_ENHANCE(7));
+	writel_relaxed(128 | 128 << 16, vfe->base + VFE_0_CHROMA_ENHANCE(8));
+}
+
 static void vfe_set_demux_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
+	static const u8 bayer_even[] = { 0xc9, 0x9c, 0xca, 0xac };
+	static const u8 bayer_odd[] = { 0xac, 0xca, 0x9c, 0xc9 };
+	int pattern = vfe_bayer_pattern(line->fmt[MSM_VFE_PAD_SINK].code);
 	u32 val, even_cfg, odd_cfg;
 
-	writel_relaxed(VFE_0_DEMUX_CFG_PERIOD, vfe->base + VFE_0_DEMUX_CFG);
+	writel_relaxed(pattern < 0 ? VFE_0_DEMUX_CFG_PERIOD :
+				     VFE_0_DEMUX_CFG_PERIOD_BAYER,
+		       vfe->base + VFE_0_DEMUX_CFG);
 
 	val = VFE_0_DEMUX_GAIN_0_CH0_EVEN | VFE_0_DEMUX_GAIN_0_CH0_ODD;
 	writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
 
 	val = VFE_0_DEMUX_GAIN_1_CH1 | VFE_0_DEMUX_GAIN_1_CH2;
 	writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
+
+	if (pattern >= 0) {
+		val = VFE_0_DEMUX_GAIN_BAYER10;
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_0);
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_GAIN_1);
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_RIGHT_GAIN_0);
+		writel_relaxed(val, vfe->base + VFE_0_DEMUX_RIGHT_GAIN_1);
+		writel_relaxed(bayer_even[pattern], vfe->base + VFE_0_DEMUX_EVEN_CFG);
+		writel_relaxed(bayer_odd[pattern], vfe->base + VFE_0_DEMUX_ODD_CFG);
+		vfe_set_isp_cfg(vfe);
+		return;
+	}
 
 	switch (line->fmt[MSM_VFE_PAD_SINK].code) {
 	case MEDIA_BUS_FMT_YUYV8_1X16:
@@ -859,7 +1020,12 @@ static void vfe_set_cgc_override(struct vfe_device *vfe, u8 wm, u8 enable)
 
 static void vfe_set_camif_cfg(struct vfe_device *vfe, struct vfe_line *line)
 {
+	int pattern = vfe_bayer_pattern(line->fmt[MSM_VFE_PAD_SINK].code);
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
 	u32 val;
+
+	if (pattern < 0)
+		width *= 2;
 
 	switch (line->fmt[MSM_VFE_PAD_SINK].code) {
 	case MEDIA_BUS_FMT_YUYV8_1X16:
@@ -878,13 +1044,17 @@ static void vfe_set_camif_cfg(struct vfe_device *vfe, struct vfe_line *line)
 	}
 
 	val |= VFE_0_CORE_CFG_COMPOSITE_REG_UPDATE_EN;
+
+	if (pattern >= 0)
+		val = pattern;
+
 	writel_relaxed(val, vfe->base + VFE_0_CORE_CFG);
 
-	val = line->fmt[MSM_VFE_PAD_SINK].width * 2 - 1;
+	val = width - 1;
 	val |= (line->fmt[MSM_VFE_PAD_SINK].height - 1) << 16;
 	writel_relaxed(val, vfe->base + VFE_0_CAMIF_FRAME_CFG);
 
-	val = line->fmt[MSM_VFE_PAD_SINK].width * 2 - 1;
+	val = width - 1;
 	writel_relaxed(val, vfe->base + VFE_0_CAMIF_WINDOW_WIDTH_CFG);
 
 	val = line->fmt[MSM_VFE_PAD_SINK].height - 1;
@@ -930,12 +1100,25 @@ static void vfe_set_module_cfg(struct vfe_device *vfe, u8 enable)
 		       VFE_0_MODULE_LENS_EN_CHROMA_UPSAMPLE;
 	u32 val_zoom = VFE_0_MODULE_ZOOM_EN_SCALE_ENC |
 		       VFE_0_MODULE_ZOOM_EN_CROP_ENC;
+	struct vfe_line *line = &vfe->line[VFE_LINE_PIX];
+	u32 val_color = 0;
+
+	if (vfe_bayer_pattern(line->fmt[MSM_VFE_PAD_SINK].code) >= 0) {
+		val_lens = VFE_0_MODULE_LENS_EN_DEMUX |
+			   VFE_0_MODULE_LENS_EN_DEMOSAIC |
+			   VFE_0_MODULE_LENS_EN_BLACK_LEVEL;
+		val_color = VFE_0_MODULE_COLOR_EN_COLOR_CORRECT |
+			    VFE_0_MODULE_COLOR_EN_GAMMA |
+			    VFE_0_MODULE_COLOR_EN_CHROMA_ENHANCE;
+	}
 
 	if (enable) {
 		vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN, val_lens);
+		vfe_reg_set(vfe, VFE_0_MODULE_COLOR_EN, val_color);
 		vfe_reg_set(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 	} else {
 		vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, val_lens);
+		vfe_reg_clr(vfe, VFE_0_MODULE_COLOR_EN, val_color);
 		vfe_reg_clr(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 	}
 }
