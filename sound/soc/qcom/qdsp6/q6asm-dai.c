@@ -14,6 +14,7 @@
 #include <sound/pcm.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include <sound/control.h>
 #include <sound/compress_driver.h>
 #include <asm/div64.h>
 #include <asm/dma.h>
@@ -102,9 +103,10 @@ struct q6asm_dai_rtd {
 	struct delayed_work switch_work;
 };
 
-/* The stream that uses a compressed DAI */
+/* Settings of a compressed DAI that outlive the stream */
 struct q6asm_compr_dai {
 	struct mutex lock;
+	u32 volume[2];
 	struct q6asm_dai_rtd *prtd;
 };
 
@@ -1202,6 +1204,21 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 	return 0;
 }
 
+static int q6asm_compr_apply_volume(struct snd_soc_component *component,
+				    struct snd_compr_stream *stream, int stream_id)
+{
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+	struct snd_soc_pcm_runtime *rtd = stream->private_data;
+	struct q6asm_compr_dai *compr;
+
+	compr = &prtd->pdata->compr[snd_soc_rtd_to_cpu(rtd, 0)->driver->id];
+
+	guard(mutex)(&compr->lock);
+
+	return q6asm_set_volume(prtd->audio_client, stream_id,
+				compr->volume[0], compr->volume[1]);
+}
+
 /* Open the second stream of the session for the next track */
 static int q6asm_compr_next_track(struct snd_soc_component *component,
 				  struct snd_compr_stream *stream)
@@ -1231,6 +1248,8 @@ static int q6asm_compr_next_track(struct snd_soc_component *component,
 		q6asm_cmd(prtd->audio_client, id, CMD_CLOSE);
 		return ret;
 	}
+
+	q6asm_compr_apply_volume(component, stream, id);
 
 	guard(spinlock_irqsave)(&prtd->lock);
 	prtd->next_initial_samples_drop = 0;
@@ -1278,6 +1297,8 @@ static int q6asm_dai_compr_trigger(struct snd_soc_component *component,
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		q6asm_compr_apply_volume(component, stream, prtd->stream_id);
+		fallthrough;
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
@@ -1496,8 +1517,98 @@ static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 	Q6ASM_FEDAI_DRIVER(8),
 };
 
+static int q6asm_compr_volume_info(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 2;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = Q6ASM_VOLUME_UNITY;
+
+	return 0;
+}
+
+static int q6asm_compr_volume_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	struct q6asm_compr_dai *compr = &pdata->compr[kcontrol->private_value];
+
+	guard(mutex)(&compr->lock);
+
+	ucontrol->value.integer.value[0] = compr->volume[0];
+	ucontrol->value.integer.value[1] = compr->volume[1];
+
+	return 0;
+}
+
+static int q6asm_compr_volume_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	struct q6asm_compr_dai *compr = &pdata->compr[kcontrol->private_value];
+	long left = ucontrol->value.integer.value[0];
+	long right = ucontrol->value.integer.value[1];
+	struct q6asm_dai_rtd *prtd;
+	uint32_t cur, next;
+
+	if (left < 0 || left > Q6ASM_VOLUME_UNITY ||
+	    right < 0 || right > Q6ASM_VOLUME_UNITY)
+		return -EINVAL;
+
+	guard(mutex)(&compr->lock);
+
+	if (compr->volume[0] == left && compr->volume[1] == right)
+		return 0;
+
+	compr->volume[0] = left;
+	compr->volume[1] = right;
+
+	prtd = compr->prtd;
+	if (!prtd || !READ_ONCE(prtd->opened))
+		return 1;
+
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		cur = prtd->stream_id;
+		next = prtd->next_track_stream_id;
+	}
+
+	/* The start of the stream sets it again, so a failure is not fatal */
+	q6asm_set_volume(prtd->audio_client, cur, left, right);
+	if (next)
+		q6asm_set_volume(prtd->audio_client, next, left, right);
+
+	return 1;
+}
+
+static int q6asm_dai_compress_new(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_kcontrol_new volume = {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.info = q6asm_compr_volume_info,
+		.get = q6asm_compr_volume_get,
+		.put = q6asm_compr_volume_put,
+		.private_value = cpu_dai->driver->id,
+	};
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	int ret;
+
+	ret = snd_soc_new_compress(rtd);
+	if (ret)
+		return ret;
+
+	snprintf(name, sizeof(name), "%s Playback Volume", cpu_dai->driver->name);
+	volume.name = name;
+
+	return snd_soc_add_component_controls(cpu_dai->component, &volume, 1);
+}
+
 static const struct snd_soc_dai_ops q6asm_dai_ops = {
-	.compress_new = snd_soc_new_compress,
+	.compress_new = q6asm_dai_compress_new,
 };
 
 static int of_q6asm_parse_dai_data(struct device *dev,
@@ -1560,8 +1671,11 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	if (!pdata)
 		return -ENOMEM;
 
-	for (i = 0; i < ARRAY_SIZE(pdata->compr); i++)
+	for (i = 0; i < ARRAY_SIZE(pdata->compr); i++) {
 		mutex_init(&pdata->compr[i].lock);
+		pdata->compr[i].volume[0] = Q6ASM_VOLUME_UNITY;
+		pdata->compr[i].volume[1] = Q6ASM_VOLUME_UNITY;
+	}
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
 	if (rc < 0)

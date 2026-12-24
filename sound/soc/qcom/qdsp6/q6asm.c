@@ -29,6 +29,7 @@
 #define ASM_DATA_CMD_EOS			0x00010BDB
 #define ASM_DATA_EVENT_RENDERED_EOS		0x00010C1C
 #define ASM_NULL_POPP_TOPOLOGY			0x00010C68
+#define ASM_DEFAULT_POPP_TOPOLOGY		0x00010BE4
 #define ASM_STREAM_CMD_FLUSH_READBUFS		0x00010C09
 #define ASM_STREAM_CMD_SET_ENCDEC_PARAM		0x00010C10
 #define ASM_STREAM_POSTPROC_TOPO_ID_NONE	0x00010C68
@@ -56,6 +57,9 @@
 #define ASM_MEDIA_FMT_APE			0x00012f32
 #define ASM_DATA_CMD_REMOVE_INITIAL_SILENCE	0x00010D67
 #define ASM_DATA_CMD_REMOVE_TRAILING_SILENCE	0x00010D68
+#define ASM_STREAM_CMD_SET_PP_PARAMS_V2		0x00010DA1
+#define ASM_MODULE_ID_VOL_CTRL			0x00010BFE
+#define ASM_PARAM_ID_MULTICHANNEL_GAIN		0x00010713
 
 
 #define ASM_LEGACY_STREAM_SESSION	0
@@ -124,6 +128,32 @@ struct asm_aac_fmt_blk_v2 {
 	u16 channel_config;
 	u16 total_size_of_pce_bits;
 	u32 sample_rate;
+} __packed;
+
+struct asm_param_hdr {
+	u32 module_id;
+	u32 param_id;
+	u16 param_size;
+	u16 reserved;
+} __packed;
+
+struct asm_channel_gain {
+	u8 channel_type;
+	u8 reserved[3];
+	u32 gain;	/* Q28 */
+} __packed;
+
+#define ASM_GAIN_MAX_CHANNELS	8
+
+struct asm_stream_cmd_set_volume {
+	/* Payload address and memory map handle, all 0 for data in the packet */
+	u32 data_payload_addr_lsw;
+	u32 data_payload_addr_msw;
+	u32 mem_map_handle;
+	u32 data_payload_size;
+	struct asm_param_hdr param;
+	u32 num_channels;
+	struct asm_channel_gain gain[ASM_GAIN_MAX_CHANNELS];
 } __packed;
 
 struct asm_wmastdv9_fmt_blk_v2 {
@@ -672,6 +702,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		case ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2:
 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
 		case ASM_DATA_CMD_REMOVE_TRAILING_SILENCE:
+		case ASM_STREAM_CMD_SET_PP_PARAMS_V2:
 			if (result->status != 0) {
 				dev_err(ac->dev,
 					"cmd = 0x%x returned error = 0x%x\n",
@@ -974,7 +1005,9 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	/* source endpoint : matrix */
 	open->sink_endpointype = ASM_END_POINT_DEVICE_MATRIX;
 	open->bits_per_sample = bits_per_sample;
-	open->postprocopo_id = ASM_NULL_POPP_TOPOLOGY;
+	/* The volume of compressed streams is set in the DSP, which takes a topology */
+	open->postprocopo_id = format == FORMAT_LINEAR_PCM ? ASM_NULL_POPP_TOPOLOGY :
+							     ASM_DEFAULT_POPP_TOPOLOGY;
 
 	switch (format) {
 	case SND_AUDIOCODEC_MP3:
@@ -1351,6 +1384,53 @@ int q6asm_stream_media_format_block_aac(struct audio_client *ac,
 	return q6asm_ac_send_cmd_sync(ac, pkt);
 }
 EXPORT_SYMBOL_GPL(q6asm_stream_media_format_block_aac);
+
+/**
+ * q6asm_set_volume() - set the volume of a compressed stream
+ *
+ * @ac: audio client pointer
+ * @stream_id: stream id
+ * @left: gain of the left channel, Q6ASM_VOLUME_UNITY leaves it as it is
+ * @right: gain of the right channel
+ *
+ * Return: Will be an negative value on error or zero on success
+ */
+int q6asm_set_volume(struct audio_client *ac, uint32_t stream_id,
+		     u32 left, u32 right)
+{
+	struct asm_stream_cmd_set_volume *vol;
+	struct apr_pkt *pkt;
+	int pkt_size = APR_HDR_SIZE + sizeof(*vol);
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	vol = p + APR_HDR_SIZE;
+
+	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+
+	pkt->hdr.opcode = ASM_STREAM_CMD_SET_PP_PARAMS_V2;
+	vol->data_payload_size = sizeof(*vol) -
+				 offsetof(struct asm_stream_cmd_set_volume, param);
+	vol->param.module_id = ASM_MODULE_ID_VOL_CTRL;
+	vol->param.param_id = ASM_PARAM_ID_MULTICHANNEL_GAIN;
+	vol->param.param_size = sizeof(*vol) -
+			  offsetof(struct asm_stream_cmd_set_volume, num_channels);
+
+	/* Mono streams come out of the decoder as a centre channel */
+	vol->num_channels = 3;
+	vol->gain[0].channel_type = PCM_CHANNEL_FL;
+	vol->gain[0].gain = left << 15;
+	vol->gain[1].channel_type = PCM_CHANNEL_FR;
+	vol->gain[1].gain = right << 15;
+	vol->gain[2].channel_type = PCM_CHANNEL_FC;
+	vol->gain[2].gain = ((left + right) / 2) << 15;
+
+	return q6asm_ac_send_cmd_sync(ac, pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_set_volume);
 
 static int q6asm_stream_remove_silence(struct audio_client *ac, uint32_t stream_id,
 				       uint32_t cmd,
