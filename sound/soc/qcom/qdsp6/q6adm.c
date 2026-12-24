@@ -395,7 +395,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
 				      rate, channel_mode, bit_width, app_type);
 	if (copp) {
-		dev_err(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
+		dev_dbg(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
 		return copp;
 	}
 
