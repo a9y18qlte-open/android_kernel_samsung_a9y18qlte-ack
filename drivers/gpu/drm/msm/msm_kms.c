@@ -12,6 +12,7 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_mode_config.h>
+#include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/clients/drm_client_setup.h>
 
@@ -413,6 +414,17 @@ int msm_kms_pm_prepare(struct device *dev)
 	}
 
 	priv->pm_suspend_skipped = false;
+
+	/*
+	 * Nothing is on the screen. Saving the state would power the hardware
+	 * up, only to turn it off again.
+	 */
+	priv->pm_suspend_idle = pm_runtime_suspended(dev);
+	if (priv->pm_suspend_idle) {
+		drm_kms_helper_poll_disable(ddev);
+		return 0;
+	}
+
 	return drm_mode_config_helper_suspend(ddev);
 }
 
@@ -427,6 +439,12 @@ void msm_kms_pm_complete(struct device *dev)
 	if (priv->pm_suspend_skipped) {
 		priv->pm_suspend_skipped = false;
 		msm_kms_hold_display(dev, false);
+		return;
+	}
+
+	if (priv->pm_suspend_idle) {
+		priv->pm_suspend_idle = false;
+		drm_kms_helper_poll_enable(ddev);
 		return;
 	}
 

@@ -204,6 +204,7 @@ struct msm_drm_private {
 
 	bool doze_active;
 	bool pm_suspend_skipped;
+	bool pm_suspend_idle;
 };
 
 const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format, uint64_t modifier);
