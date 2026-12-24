@@ -77,6 +77,45 @@ int q6cvs_mute(struct q6voice_session *cvs, u16 direction, bool mute)
 }
 EXPORT_SYMBOL_GPL(q6cvs_mute);
 
+#define VSS_IRECORD_CMD_START				0x000112BE
+#define VSS_IRECORD_CMD_STOP				0x00011237
+#define VSS_IRECORD_TAP_POINT_STREAM_END		0x00010F79
+#define VSS_IRECORD_MODE_TX_RX_STEREO			0x00010F7A
+
+struct vss_irecord_cmd_start_cmd {
+	struct apr_hdr hdr;
+	u32 rx_tap_point;
+	u32 tx_tap_point;
+	u16 port_id;
+	u32 mode;
+} __packed;
+
+/*
+ * Send the call to an AFE port: the near end on the left and the far
+ * end on the right channel.
+ */
+int q6cvs_record(struct q6voice_session *cvs, bool start, u16 port_id)
+{
+	struct vss_irecord_cmd_start_cmd cmd = { 0 };
+	struct apr_pkt stop = { 0 };
+
+	if (!start) {
+		stop.hdr.pkt_size = APR_HDR_SIZE;
+		stop.hdr.opcode = VSS_IRECORD_CMD_STOP;
+		return q6voice_common_send(cvs, &stop.hdr);
+	}
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IRECORD_CMD_START;
+	cmd.rx_tap_point = VSS_IRECORD_TAP_POINT_STREAM_END;
+	cmd.tx_tap_point = VSS_IRECORD_TAP_POINT_STREAM_END;
+	cmd.port_id = port_id;
+	cmd.mode = VSS_IRECORD_MODE_TX_RX_STEREO;
+
+	return q6voice_common_send(cvs, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_record);
+
 #define VSS_ISTREAM_CMD_REGISTER_STATIC_CAL_DATA	0x0001307D
 #define VSS_ISTREAM_CMD_DEREGISTER_STATIC_CAL_DATA	0x0001307E
 #define Q6CVS_MAX_COL_INFO_SIZE				324

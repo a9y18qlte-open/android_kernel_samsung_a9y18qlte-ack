@@ -253,7 +253,34 @@ static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol, struct snd_
 	return 1;
 }
 
+static int q6voice_get_record_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+
+	ucontrol->value.integer.value[0] =
+		q6voice_get_record(snd_soc_component_get_drvdata(c));
+
+	return 0;
+}
+
+static int q6voice_put_record_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	bool record = !!ucontrol->value.integer.value[0];
+	int ret;
+
+	if (q6voice_get_record(v) == record)
+		return 0;
+
+	ret = q6voice_set_record(v, record);
+
+	return ret < 0 ? ret : 1;
+}
+
 static const struct snd_kcontrol_new q6voice_kcontrols[] = {
+	SOC_SINGLE_BOOL_EXT("Voice Record Switch", 0,
+			    q6voice_get_record_kctrl, q6voice_put_record_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 TX Topology", VOICEMMODE1, 1, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 RX Topology", VOICEMMODE1, 0, S32_MAX, 0,

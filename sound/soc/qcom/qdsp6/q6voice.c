@@ -93,6 +93,7 @@ static struct device *q6voice_cal_dev;
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
+	bool recording;
 	u32 cal_handles[Q6VOICE_CAL_MAX];
 };
 
@@ -112,6 +113,7 @@ struct q6voice {
 	bool cvd_v2_2;
 	bool cvd_v2_3;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
+	bool record;	/* calls are recorded */
 };
 
 static void q6voice_register_cal(struct q6voice_path *p)
@@ -248,6 +250,28 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	return cvp;
 }
 
+/* Must be called with the path locked and its sessions running */
+static int q6voice_path_record(struct q6voice_path *p, bool record)
+{
+	struct q6voice_session *cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	int ret;
+
+	if (p->runtime->recording == record)
+		return 0;
+	if (!cvs)
+		return -ENODEV;
+
+	ret = q6cvs_record(cvs, record, q6afe_get_port_id(VOICE_RECORD_TX));
+	if (ret) {
+		dev_err(p->v->dev, "failed to %s recording path %d: %d\n",
+			record ? "start" : "stop", p->type, ret);
+		return ret;
+	}
+	p->runtime->recording = record;
+
+	return 0;
+}
+
 static int q6voice_path_start(struct q6voice_path *p)
 {
 	struct device *dev = p->v->dev;
@@ -331,6 +355,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto start_err;
 	}
 
+	/* The call goes on without a recording if this fails */
+	if (READ_ONCE(p->v->record))
+		q6voice_path_record(p, true);
+
 	return ret;
 
 start_err:
@@ -386,6 +414,9 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
+
+	q6voice_path_record(p, false);
+	p->runtime->recording = false;
 
 	ret = q6mvm_start(mvm, false);
 	if (ret)
@@ -562,6 +593,33 @@ void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		p->rx_port = index;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
+
+bool q6voice_get_record(struct q6voice *v)
+{
+	return READ_ONCE(v->record);
+}
+EXPORT_SYMBOL_GPL(q6voice_get_record);
+
+/* Applies to the running call and to every call that starts later */
+int q6voice_set_record(struct q6voice *v, bool record)
+{
+	enum q6voice_path_type path;
+	int ret = 0;
+
+	WRITE_ONCE(v->record, record);
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+		struct q6voice_path *p = &v->paths[path];
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->started == 3)
+			ret = q6voice_path_record(p, record) ?: ret;
+		mutex_unlock(&p->lock);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_record);
 
 u32 q6voice_get_topology(struct q6voice *v, enum q6voice_path_type path,
 			 bool capture)
