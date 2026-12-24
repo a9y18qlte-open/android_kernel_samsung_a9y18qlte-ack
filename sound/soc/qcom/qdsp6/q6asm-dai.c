@@ -13,6 +13,7 @@
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
 #include <linux/spinlock.h>
+#include <linux/pm_wakeup.h>
 #include <linux/workqueue.h>
 #include <sound/control.h>
 #include <sound/compress_driver.h>
@@ -48,6 +49,11 @@
  * wakes up to send more.
  */
 #define COMPR_MAX_IN_FLIGHT	2
+/*
+ * Time for user space to run and refill the buffer, in ms. The interrupt of the
+ * DSP does not end suspend-to-idle by itself, so these have to be hard events.
+ */
+#define COMPR_WAKEUP_MS		500
 /* What the DSP still holds behind the decoder: output frames and effects */
 #define COMPR_DSP_OUTPUT_FRAMES	2
 #define COMPR_DSP_PP_MS		25
@@ -115,6 +121,7 @@ struct q6asm_dai_data {
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
+	struct wakeup_source *ws;
 	struct q6asm_compr_dai compr[MAX_SESSIONS];
 };
 
@@ -631,6 +638,7 @@ static void q6asm_compr_drain_done(struct q6asm_dai_rtd *prtd)
 	prtd->eos_sent = false;
 	prtd->drain_done = true;
 	queue_work(system_highpri_wq, &prtd->drain_work);
+	pm_wakeup_ws_event(prtd->pdata->ws, COMPR_WAKEUP_MS, true);
 }
 
 /* Playback time of the decoded data that the DSP holds, up to the early notice */
@@ -671,6 +679,7 @@ static void q6asm_compr_check_track_end(struct q6asm_dai_rtd *prtd)
 	if (!q6asm_compr_track_decoded(prtd))
 		return;
 
+	pm_wakeup_ws_event(prtd->pdata->ws, COMPR_WAKEUP_MS, true);
 	mod_delayed_work(system_highpri_wq, &prtd->switch_work,
 			 msecs_to_jiffies(q6asm_compr_drain_delay_ms(prtd)));
 }
@@ -754,6 +763,11 @@ static void compress_event_handler(uint32_t opcode, uint32_t token,
 		q6asm_compr_check_track_end(prtd);
 
 		snd_compr_fragment_elapsed(prtd->cstream);
+
+		/* Without this the buffer would run empty in system suspend */
+		if (prtd->state == Q6ASM_STREAM_RUNNING && !prtd->draining &&
+		    prtd->bytes_received - prtd->bytes_sent < prtd->pcm_size / 2)
+			pm_wakeup_ws_event(prtd->pdata->ws, COMPR_WAKEUP_MS, true);
 		break;
 
 	default:
@@ -1675,6 +1689,11 @@ static int of_q6asm_parse_dai_data(struct device *dev,
 	return 0;
 }
 
+static void q6asm_dai_unregister_ws(void *ws)
+{
+	wakeup_source_unregister(ws);
+}
+
 static int q6asm_dai_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1692,6 +1711,11 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 		pdata->compr[i].volume[0] = Q6ASM_VOLUME_UNITY;
 		pdata->compr[i].volume[1] = Q6ASM_VOLUME_UNITY;
 	}
+
+	pdata->ws = wakeup_source_register(dev, "q6asm-compress");
+	rc = devm_add_action_or_reset(dev, q6asm_dai_unregister_ws, pdata->ws);
+	if (rc)
+		return rc;
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
 	if (rc < 0)
