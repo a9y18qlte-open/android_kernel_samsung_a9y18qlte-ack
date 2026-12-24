@@ -30,6 +30,7 @@
 #define VFE_HALT_TIMEOUT_MS 100
 /* Frame drop value. VAL + UPDATES - 1 should not exceed 31 */
 #define VFE_FRAME_DROP_VAL 30
+#define VFE_FRAME_KEEP_ALL 0xffffffff
 
 #define vfe_line_array(ptr_line)	\
 	((const struct vfe_line (*)[]) &(ptr_line)[-(ptr_line)->id])

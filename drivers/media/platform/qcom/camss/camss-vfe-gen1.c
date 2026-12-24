@@ -221,7 +221,7 @@ static int vfe_enable_output(struct vfe_line *line)
 		vfe_output_frame_drop(vfe, output, 1 << frame_skip);
 		break;
 	case VFE_OUTPUT_CONTINUOUS:
-		vfe_output_frame_drop(vfe, output, 3 << frame_skip);
+		vfe_output_frame_drop(vfe, output, VFE_FRAME_KEEP_ALL << frame_skip);
 		break;
 	default:
 		vfe_output_frame_drop(vfe, output, 0);
@@ -423,7 +423,7 @@ static void vfe_buf_update_wm_on_next(struct vfe_device *vfe,
 {
 	switch (output->state) {
 	case VFE_OUTPUT_CONTINUOUS:
-		vfe_output_frame_drop(vfe, output, 3);
+		vfe_output_frame_drop(vfe, output, VFE_FRAME_KEEP_ALL);
 		break;
 	case VFE_OUTPUT_SINGLE:
 	default:
@@ -473,7 +473,7 @@ static void vfe_buf_update_wm_on_new(struct vfe_device *vfe,
 			else
 				vfe_output_update_ping_addr(vfe, output, 0, line);
 
-			vfe_output_frame_drop(vfe, output, 3);
+			vfe_output_frame_drop(vfe, output, VFE_FRAME_KEEP_ALL);
 			output->state = VFE_OUTPUT_CONTINUOUS;
 		} else {
 			vfe_buf_add_pending(output, new_buf);
@@ -587,7 +587,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 			vfe_output_frame_drop(vfe, output, 2);
 			break;
 		case VFE_OUTPUT_CONTINUOUS:
-			vfe_output_frame_drop(vfe, output, 3);
+			vfe_output_frame_drop(vfe, output, VFE_FRAME_KEEP_ALL);
 			break;
 		default:
 			vfe_output_frame_drop(vfe, output, 0);
