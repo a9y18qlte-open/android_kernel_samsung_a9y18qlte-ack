@@ -122,6 +122,7 @@ struct q6asm_dai_data {
 	int num_dais;
 	long long int sid;
 	struct wakeup_source *ws;
+	unsigned long low_latency;	/* bit mask of DAI ids */
 	struct q6asm_compr_dai compr[MAX_SESSIONS];
 };
 
@@ -244,6 +245,12 @@ static void event_handler(uint32_t opcode, uint32_t token,
 	}
 }
 
+static int q6asm_dai_perf_mode(struct q6asm_dai_data *pdata, int id)
+{
+	return test_bit(id, &pdata->low_latency) ? LOW_LATENCY_PCM_MODE :
+						   LEGACY_PCM_MODE;
+}
+
 static int q6asm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -315,7 +322,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	}
 
 	prtd->session_id = q6asm_get_session_id(prtd->audio_client);
-	ret = q6routing_stream_open(soc_prtd->dai_link->id, LEGACY_PCM_MODE,
+	ret = q6routing_stream_open(soc_prtd->dai_link->id,
+			      q6asm_dai_perf_mode(pdata, soc_prtd->dai_link->id),
 			      prtd->session_id, substream->stream);
 	if (ret) {
 		dev_err(dev, "%s: stream reg failed ret:%d\n", __func__, ret);
@@ -428,7 +436,7 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
 	int ret = 0;
-	int stream_id;
+	int stream_id, step;
 
 	stream_id = cpu_dai->driver->id;
 
@@ -445,7 +453,7 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	prtd->substream = substream;
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 				(q6asm_cb)event_handler, prtd, stream_id,
-				LEGACY_PCM_MODE);
+				q6asm_dai_perf_mode(pdata, stream_id));
 	if (IS_ERR(prtd->audio_client)) {
 		dev_info(dev, "%s: Could not allocate memory\n", __func__);
 		ret = PTR_ERR(prtd->audio_client);
@@ -478,14 +486,16 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		}
 	}
 
+	/* 10 ms at 48 kHz, or 1 ms for low latency streams */
+	step = test_bit(stream_id, &pdata->low_latency) ? 48 : 480;
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n",
 								ret);
 	}
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_BUFFER_SIZE, step);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n",
 								ret);
@@ -1672,6 +1682,9 @@ static int of_q6asm_parse_dai_data(struct device *dev,
 
 		dai_drv = &pdata->dais[idx++];
 		*dai_drv = q6asm_fe_dais_template[id];
+
+		if (of_property_read_bool(node, "qcom,low-latency"))
+			__set_bit(id, &pdata->low_latency);
 
 		ret = of_property_read_u32(node, "direction", &dir);
 		if (ret)
