@@ -365,6 +365,7 @@ struct session_data {
 	int bits_per_sample;
 	int channels;
 	int perf_mode;
+	int stream_id;
 	int numcopps;
 	int fedai_id;
 	unsigned long copp_map;
@@ -380,41 +381,16 @@ struct msm_routing_data {
 
 static struct msm_routing_data *routing_data;
 
-/**
- * q6routing_stream_open() - Register a new stream for route setup
- *
- * @fedai_id: Frontend dai id.
- * @perf_mode: Performance mode.
- * @stream_id: ASM stream id to map.
- * @stream_type: Direction of stream
- *
- * Return: Will be an negative on error or a zero on success.
- */
-int q6routing_stream_open(int fedai_id, int perf_mode,
-			   int stream_id, int stream_type)
+/* Connect a session to the port its mixer control selects */
+static int q6routing_map_session(struct session_data *session)
 {
+	struct session_data *pdata = &routing_data->port_data[session->port_id];
 	int j, topology, num_copps = 0;
 	struct route_payload payload;
 	struct q6copp *copp;
 	int copp_idx;
-	struct session_data *session, *pdata;
 
-	if (!routing_data) {
-		pr_err("Routing driver not yet ready\n");
-		return -EINVAL;
-	}
-
-	session = &routing_data->sessions[stream_id - 1];
-	if (session->port_id < 0) {
-		dev_err(routing_data->dev, "Routing not setup for MultiMedia%d Session\n",
-			session->fedai_id);
-		return -EINVAL;
-	}
-
-	pdata = &routing_data->port_data[session->port_id];
-
-	mutex_lock(&routing_data->lock);
-	session->fedai_id = fedai_id;
+	lockdep_assert_held(&routing_data->lock);
 
 	session->path_type = pdata->path_type;
 	session->sample_rate = pdata->sample_rate;
@@ -425,13 +401,11 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	topology = NULL_COPP_TOPOLOGY;
 	copp = q6adm_open(routing_data->dev, session->port_id,
 			      session->path_type, session->sample_rate,
-			      session->channels, topology, perf_mode,
+			      session->channels, topology, session->perf_mode,
 			      session->bits_per_sample, 0, 0);
 
-	if (IS_ERR_OR_NULL(copp)) {
-		mutex_unlock(&routing_data->lock);
+	if (IS_ERR_OR_NULL(copp))
 		return -EINVAL;
-	}
 
 	copp_idx = q6adm_get_copp_id(copp);
 	set_bit(copp_idx, &session->copp_map);
@@ -445,13 +419,48 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 
 	if (num_copps) {
 		payload.num_copps = num_copps;
-		payload.session_id = stream_id;
+		payload.session_id = session->stream_id;
 		q6adm_matrix_map(routing_data->dev, session->path_type,
-				 payload, perf_mode);
+				 payload, session->perf_mode);
 	}
-	mutex_unlock(&routing_data->lock);
 
 	return 0;
+}
+
+/**
+ * q6routing_stream_open() - Register a new stream for route setup
+ *
+ * @fedai_id: Frontend dai id.
+ * @perf_mode: Performance mode.
+ * @stream_id: ASM stream id to map.
+ * @stream_type: Direction of stream
+ *
+ * Return: Will be an negative on error or a zero on success.
+ */
+int q6routing_stream_open(int fedai_id, int perf_mode,
+			   int stream_id, int stream_type)
+{
+	struct session_data *session;
+
+	if (!routing_data) {
+		pr_err("Routing driver not yet ready\n");
+		return -EINVAL;
+	}
+
+	session = &routing_data->sessions[stream_id - 1];
+	if (session->port_id < 0) {
+		dev_err(routing_data->dev, "Routing not setup for MultiMedia%d Session\n",
+			session->fedai_id);
+		return -EINVAL;
+	}
+
+	guard(mutex)(&routing_data->lock);
+
+	session->fedai_id = fedai_id;
+	session->perf_mode = perf_mode;
+	session->stream_id = stream_id;
+
+	return q6routing_map_session(session);
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_open);
 
@@ -480,6 +489,8 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 {
 	struct session_data *session;
 	int idx;
+
+	guard(mutex)(&routing_data->lock);
 
 	session = get_session_from_id(routing_data, fedai_id);
 	if (!session)
@@ -516,6 +527,38 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * Move a stream that is already open to the port that was just selected. The
+ * caller powered the new path up, so the port settings are known by now.
+ */
+static void q6routing_move_session(struct msm_routing_data *data,
+				   struct session_data *session)
+{
+	struct q6copp *old[MAX_COPPS_PER_PORT] = {};
+	unsigned long old_map;
+	int idx;
+
+	guard(mutex)(&data->lock);
+
+	if (!session->copp_map || session->port_id < 0 ||
+	    session->path_type != ADM_PATH_PLAYBACK ||
+	    !data->port_data[session->port_id].sample_rate)
+		return;
+
+	old_map = session->copp_map;
+	memcpy(old, session->copps, sizeof(old));
+	session->copp_map = 0;
+	memset(session->copps, 0, sizeof(session->copps));
+
+	if (q6routing_map_session(session))
+		dev_err(data->dev, "Failed to move MultiMedia%d to port %d\n",
+			session->fedai_id + 1, session->port_id);
+
+	for_each_set_bit(idx, &old_map, MAX_COPPS_PER_PORT)
+		if (old[idx])
+			q6adm_close(data->dev, old[idx]);
+}
+
 static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 				       struct snd_ctl_elem_value *ucontrol)
 {
@@ -535,6 +578,7 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 
 		session->port_id = be_id;
 		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, update);
+		q6routing_move_session(data, session);
 	} else {
 		/*
 		 * Another port may already have taken over the session. The
