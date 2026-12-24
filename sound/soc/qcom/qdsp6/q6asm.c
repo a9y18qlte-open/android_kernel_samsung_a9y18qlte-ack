@@ -274,6 +274,8 @@ struct audio_client {
 	struct audio_port_data port[2];
 	wait_queue_head_t cmd_wait;
 	struct aprv2_ibasic_rsp_result_t result;
+	/* Opcode q6asm_ac_send_cmd_sync() is waiting for */
+	uint32_t sync_opcode;
 	int perf_mode;
 	struct q6asm *q6asm;
 	struct device *dev;
@@ -596,6 +598,21 @@ int q6asm_get_hw_pointer(struct audio_client *ac, unsigned int dir)
 }
 EXPORT_SYMBOL_GPL(q6asm_get_hw_pointer);
 
+/*
+ * Commands sent without waiting are answered as well. Their results must not
+ * replace the one q6asm_ac_send_cmd_sync() waits for.
+ */
+static void q6asm_set_result(struct audio_client *ac, uint32_t opcode, uint32_t status)
+{
+	if (opcode != READ_ONCE(ac->sync_opcode))
+		return;
+
+	ac->result.status = status;
+	/* The waiter looks at the status once it sees the opcode */
+	smp_store_release(&ac->result.opcode, opcode);
+	wake_up(&ac->cmd_wait);
+}
+
 static int32_t q6asm_stream_callback(struct apr_device *adev,
 				     const struct apr_resp_pkt *data,
 				     int session_id)
@@ -646,8 +663,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				dev_err(ac->dev,
 					"cmd = 0x%x returned error = 0x%x\n",
 					result->opcode, result->status);
-				ac->result = *result;
-				wake_up(&ac->cmd_wait);
+				q6asm_set_result(ac, result->opcode, result->status);
 				ret = 0;
 				goto done;
 			}
@@ -663,8 +679,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 			break;
 		}
 
-		ac->result = *result;
-		wake_up(&ac->cmd_wait);
+		q6asm_set_result(ac, result->opcode, result->status);
 
 		if (ac->cb)
 			ac->cb(client_event, hdr->token,
@@ -880,23 +895,24 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	struct apr_hdr *hdr = &pkt->hdr;
 	int rc;
 
-	mutex_lock(&ac->cmd_lock);
+	guard(mutex)(&ac->cmd_lock);
+
 	ac->result.opcode = 0;
 	ac->result.status = 0;
+	/* The result has to be clear before an answer can fill it in */
+	smp_store_release(&ac->sync_opcode, hdr->opcode);
 
 	rc = apr_send_pkt(ac->adev, pkt);
 	if (rc < 0)
-		goto err;
+		goto out;
 
 	rc = wait_event_timeout(ac->cmd_wait,
-				(ac->result.opcode == hdr->opcode), 5 * HZ);
+				smp_load_acquire(&ac->result.opcode) == hdr->opcode,
+				5 * HZ);
 	if (!rc) {
 		dev_err(ac->dev, "CMD %x timeout\n", hdr->opcode);
-		rc =  -ETIMEDOUT;
-		goto err;
-	}
-
-	if (ac->result.status > 0) {
+		rc = -ETIMEDOUT;
+	} else if (ac->result.status > 0) {
 		dev_err(ac->dev, "DSP returned error[%x]\n",
 			ac->result.status);
 		rc = -EINVAL;
@@ -904,9 +920,8 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 		rc = 0;
 	}
 
-
-err:
-	mutex_unlock(&ac->cmd_lock);
+out:
+	WRITE_ONCE(ac->sync_opcode, 0);
 	return rc;
 }
 
