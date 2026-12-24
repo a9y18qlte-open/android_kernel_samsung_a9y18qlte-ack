@@ -1025,6 +1025,9 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 
 				if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
+					if (vfe->camss->res->version == CAMSS_660)
+						tmp = min_t(u64, tmp,
+							    div_u64(clock->freq[clock->nfreqs - 1] * 100ULL, 106));
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
@@ -1106,6 +1109,9 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 
 				if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
+					if (vfe->camss->res->version == CAMSS_660)
+						tmp = min_t(u64, tmp,
+							    div_u64(clock->freq[clock->nfreqs - 1] * 100ULL, 106));
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
