@@ -88,6 +88,26 @@ static int sm5705_fg_volt_uv(int raw, int int_mask)
 	       (raw & 0x07ff) * 1000000 / 2048;
 }
 
+/* The battery is idle when the charger is full or off and the cable powers the phone */
+static int sm5705_fg_idle_status(void)
+{
+	union power_supply_propval online, status;
+	struct power_supply *chg;
+	int ret = POWER_SUPPLY_STATUS_UNKNOWN;
+
+	chg = power_supply_get_by_name("sm5705-charger");
+	if (!chg)
+		return ret;
+	if (!power_supply_get_property(chg, POWER_SUPPLY_PROP_ONLINE, &online) &&
+	    online.intval &&
+	    !power_supply_get_property(chg, POWER_SUPPLY_PROP_STATUS, &status) &&
+	    (status.intval == POWER_SUPPLY_STATUS_FULL ||
+	     status.intval == POWER_SUPPLY_STATUS_NOT_CHARGING))
+		ret = status.intval;
+	power_supply_put(chg);
+	return ret;
+}
+
 static int sm5705_fg_get_property(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  union power_supply_propval *val)
@@ -151,6 +171,11 @@ static int sm5705_fg_get_property(struct power_supply *psy,
 		raw = sm5705_fg_read_word(fg, SM5705_REG_CURRENT);
 		if (raw < 0)
 			return raw;
+		if ((raw & 0x1fff) <= 41) {	/* within ~20 mA */
+			val->intval = sm5705_fg_idle_status();
+			if (val->intval != POWER_SUPPLY_STATUS_UNKNOWN)
+				return 0;
+		}
 		if (raw & 0x8000)
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if ((raw & 0x1fff) > 41)	/* > ~20 mA into the battery */
