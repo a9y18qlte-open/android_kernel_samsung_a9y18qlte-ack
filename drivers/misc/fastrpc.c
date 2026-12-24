@@ -1328,7 +1328,13 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
 			err = -ETIMEDOUT;
 	} else {
-		err = wait_for_completion_interruptible(&ctx->work);
+		/*
+		 * Freeze in place for system suspend. Interrupting the wait
+		 * would restart the call and send the message a second time,
+		 * while the DSP still holds the first one.
+		 */
+		err = wait_for_completion_state(&ctx->work,
+						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 	}
 
 	return err;
