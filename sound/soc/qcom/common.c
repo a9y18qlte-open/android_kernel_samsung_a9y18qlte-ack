@@ -296,16 +296,18 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
 				return ret;
 			}
 
-			if (platform) {
-				/* DPCM backend */
-				link->no_pcm = 1;
-				link->ignore_pmdown_time = 1;
-			}
 		} else {
-			/* DPCM frontend */
 			link->codecs	 = &snd_soc_dummy_dlc;
 			link->num_codecs = 1;
-			link->dynamic = 1;
+			/* DPCM frontend */
+			if (!platform)
+				link->dynamic = 1;
+		}
+
+		if (platform) {
+			/* DPCM backend, without a codec for ports inside the DSP */
+			link->no_pcm = 1;
+			link->ignore_pmdown_time = 1;
 		}
 
 		if (platform || !codec) {
