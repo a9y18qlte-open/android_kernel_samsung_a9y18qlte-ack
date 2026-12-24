@@ -2070,22 +2070,22 @@
 					};
 					opp-275000000 {
 						opp-hz = /bits/ 64 <275000000>;
-						opp-peak-kBps = <6400000 6400000 160000>;
+						opp-peak-kBps = <3071279 3071279 160000>;
 						required-opps = <&rpmpd_opp_svs>;
 					};
 					opp-300000000 {
 						opp-hz = /bits/ 64 <300000000>;
-						opp-peak-kBps = <6400000 6400000 190000>;
+						opp-peak-kBps = <3071279 3071279 190000>;
 						required-opps = <&rpmpd_opp_svs_plus>;
 					};
 					opp-330000000 {
 						opp-hz = /bits/ 64 <330000000>;
-						opp-peak-kBps = <6400000 6400000 240000>;
+						opp-peak-kBps = <3071279 3071279 240000>;
 						required-opps = <&rpmpd_opp_nom>;
 					};
 					opp-412500000 {
 						opp-hz = /bits/ 64 <412500000>;
-						opp-peak-kBps = <6400000 6400000 320000>;
+						opp-peak-kBps = <3071279 3071279 320000>;
 						required-opps = <&rpmpd_opp_turbo>;
 					};
 				};
