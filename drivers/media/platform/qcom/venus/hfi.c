@@ -355,6 +355,8 @@ int hfi_session_abort(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
+	inst->state = INST_UNINIT;
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hfi_session_abort);

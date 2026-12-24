@@ -720,7 +720,8 @@ err_cpucfg_path:
 	return ret;
 }
 
-void venus_close_common(struct venus_inst *inst, struct file *filp)
+void venus_close_common(struct venus_inst *inst, struct file *filp,
+			void (*release_session)(struct venus_inst *inst))
 {
 	/*
 	 * Make sure we don't have IRQ/IRQ-thread currently running
@@ -730,6 +731,15 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);
+
+	/*
+	 * The session is normally released with the last buffer, but vb2 does
+	 * not clean up DMABUF buffers that were never queued. The firmware can
+	 * run out of sessions if such a session is left behind.
+	 */
+	if (inst->state != INST_UNINIT)
+		release_session(inst);
+
 	hfi_session_destroy(inst);
 	v4l2_fh_del(&inst->fh, filp);
 	v4l2_fh_exit(&inst->fh);
