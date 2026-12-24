@@ -1051,6 +1051,13 @@
 		direction = <Q6ASM_DAI_RX>;
 		is-compress-dai;
 	};
+
+	/* Short buffers for games and other sounds that have to be quick */
+	dai@3 {
+		reg = <3>;
+		direction = <Q6ASM_DAI_RX>;
+		qcom,low-latency;
+	};
 };
 
 &sound {
@@ -1214,6 +1221,14 @@
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
 		};
 	};
 };
