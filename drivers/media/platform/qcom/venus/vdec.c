@@ -544,6 +544,8 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int vdec_pm_get_put(struct venus_inst *inst);
+
 static int
 vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 {
@@ -553,6 +555,10 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	int ret;
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+	if (ret)
+		return ret;
+
+	ret = vdec_pm_get_put(inst);
 	if (ret)
 		return ret;
 
@@ -664,26 +670,16 @@ static int vdec_pm_put(struct venus_inst *inst, bool autosuspend)
 	return ret < 0 ? ret : 0;
 }
 
+/* Resume the device, and keep it active for the autosuspend delay from now on */
 static int vdec_pm_get_put(struct venus_inst *inst)
 {
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_dec;
-	int ret = 0;
+	int ret;
 
-	mutex_lock(&core->pm_lock);
+	ret = vdec_pm_get(inst);
+	if (ret)
+		return ret;
 
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
-	}
-
-error:
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
+	return vdec_pm_put(inst, true);
 }
 
 static void vdec_pm_touch(struct venus_inst *inst)

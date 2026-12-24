@@ -524,6 +524,8 @@ static int venc_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int venc_pm_get_put(struct venus_inst *inst);
+
 static int
 venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 {
@@ -532,6 +534,10 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 	int ret = 0;
 
 	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, fh, cmd);
+	if (ret)
+		return ret;
+
+	ret = venc_pm_get_put(inst);
 	if (ret)
 		return ret;
 
@@ -646,26 +652,16 @@ static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 	return ret < 0 ? ret : 0;
 }
 
+/* Resume the device, and keep it active for the autosuspend delay from now on */
 static int venc_pm_get_put(struct venus_inst *inst)
 {
-	struct venus_core *core = inst->core;
-	struct device *dev = core->dev_enc;
-	int ret = 0;
+	int ret;
 
-	mutex_lock(&core->pm_lock);
+	ret = venc_pm_get(inst);
+	if (ret)
+		return ret;
 
-	if (pm_runtime_suspended(dev)) {
-		ret = pm_runtime_resume_and_get(dev);
-		if (ret < 0)
-			goto error;
-
-		ret = pm_runtime_put_autosuspend(dev);
-	}
-
-error:
-	mutex_unlock(&core->pm_lock);
-
-	return ret < 0 ? ret : 0;
+	return venc_pm_put(inst, true);
 }
 
 static void venc_pm_touch(struct venus_inst *inst)
@@ -1329,6 +1325,18 @@ error:
 	return ret;
 }
 
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	int ret;
+
+	/* The device is suspended if the client was idle before */
+	ret = venc_pm_get(inst);
+	venus_helper_vb2_stop_streaming(q);
+	if (!ret)
+		venc_pm_put(inst, true);
+}
+
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
@@ -1357,7 +1365,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 

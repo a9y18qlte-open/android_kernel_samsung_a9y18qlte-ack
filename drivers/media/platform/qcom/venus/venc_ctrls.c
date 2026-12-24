@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/pm_runtime.h>
 #include <linux/types.h>
 #include <media/v4l2-ctrls.h>
 
@@ -84,7 +85,7 @@ static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 	return ret;
 }
 
-static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
+static int venc_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct venus_inst *inst = ctrl_to_inst(ctrl);
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -400,6 +401,31 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	}
 
 	return 0;
+}
+
+static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct venus_inst *inst = ctrl_to_inst(ctrl);
+	struct venus_core *core = inst->core;
+	int ret;
+
+	/* The firmware only gets the control if the encoder is running */
+	if (!(inst->streamon_out && inst->streamon_cap))
+		return venc_set_ctrl(ctrl);
+
+	mutex_lock(&core->pm_lock);
+	ret = pm_runtime_resume_and_get(core->dev_enc);
+	mutex_unlock(&core->pm_lock);
+	if (ret < 0)
+		return ret;
+
+	ret = venc_set_ctrl(ctrl);
+
+	mutex_lock(&core->pm_lock);
+	pm_runtime_put_autosuspend(core->dev_enc);
+	mutex_unlock(&core->pm_lock);
+
+	return ret;
 }
 
 static int venc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
