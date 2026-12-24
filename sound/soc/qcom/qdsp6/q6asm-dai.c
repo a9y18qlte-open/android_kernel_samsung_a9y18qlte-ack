@@ -13,6 +13,7 @@
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <sound/compress_driver.h>
 #include <asm/div64.h>
 #include <asm/dma.h>
@@ -36,9 +37,21 @@
 
 /* Default values used if user space does not set */
 #define COMPR_PLAYBACK_MIN_FRAGMENT_SIZE (8 * 1024)
-#define COMPR_PLAYBACK_MAX_FRAGMENT_SIZE (128 * 1024)
+/* The length has to fit into the upper half of the write token */
+#define COMPR_PLAYBACK_MAX_FRAGMENT_SIZE (32 * 1024)
 #define COMPR_PLAYBACK_MIN_NUM_FRAGMENTS (4)
 #define COMPR_PLAYBACK_MAX_NUM_FRAGMENTS (16 * 4)
+
+/*
+ * Fragments queued in the DSP. A second one keeps it playing while the system
+ * wakes up to send more.
+ */
+#define COMPR_MAX_IN_FLIGHT	2
+/* What the DSP still holds behind the decoder: output frames and effects */
+#define COMPR_DSP_OUTPUT_FRAMES	2
+#define COMPR_DSP_PP_MS		25
+/* Time for user space to bring the next track before the last one ends */
+#define COMPR_DRAIN_EARLY_MS	150
 
 #define ALAC_CH_LAYOUT_MONO   ((101 << 16) | 1)
 #define ALAC_CH_LAYOUT_STEREO ((101 << 16) | 2)
@@ -67,19 +80,39 @@ struct q6asm_dai_rtd {
 	uint16_t source; /* Encoding source bit mask */
 	struct audio_client *audio_client;
 	uint32_t next_track_stream_id;
-	bool next_track;
 	uint32_t stream_id;
 	uint16_t session_id;
 	enum stream_state state;
 	uint32_t initial_samples_drop;
 	uint32_t trailing_samples_drop;
-	bool notify_on_drain;
+
+	/* Compressed streams, protected by the lock */
+	struct q6asm_dai_data *pdata;
+	uint32_t next_initial_samples_drop;
+	uint32_t next_trailing_samples_drop;
+	uint32_t closing_stream_id;	/* last track, still playing its end */
+	wait_queue_head_t close_wait;
+	unsigned int in_flight;
+	bool opened;
+	bool draining;
+	bool partial_drain;
+	bool eos_sent;
+	bool drain_done;
+	struct work_struct drain_work;
+	struct delayed_work switch_work;
+};
+
+/* The stream that uses a compressed DAI */
+struct q6asm_compr_dai {
+	struct mutex lock;
+	struct q6asm_dai_rtd *prtd;
 };
 
 struct q6asm_dai_data {
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
+	struct q6asm_compr_dai compr[MAX_SESSIONS];
 };
 
 static const struct snd_pcm_hardware q6asm_dai_hardware_capture = {
@@ -525,91 +558,199 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 	return 0;
 }
 
+/* Hand the data of the ring buffer to the DSP. Called with the lock held. */
+static void q6asm_compr_send(struct q6asm_dai_rtd *prtd)
+{
+	uint64_t avail;
+	uint32_t len;
+	u32 wflags;
+
+	lockdep_assert_held(&prtd->lock);
+
+	if (prtd->state != Q6ASM_STREAM_RUNNING)
+		return;
+
+	while (prtd->in_flight < COMPR_MAX_IN_FLIGHT) {
+		avail = prtd->bytes_received - prtd->bytes_sent;
+		len = min_t(uint64_t, avail, prtd->pcm_count);
+		/* Each write uses up a whole fragment, only the last may be short */
+		if (!len || (len < prtd->pcm_count && !prtd->draining))
+			break;
+
+		if (prtd->initial_samples_drop) {
+			q6asm_stream_remove_initial_silence(prtd->audio_client,
+							    prtd->stream_id,
+							    prtd->initial_samples_drop);
+			prtd->initial_samples_drop = 0;
+		}
+
+		wflags = 0;
+		if (prtd->partial_drain && len == avail) {
+			wflags |= ASM_LAST_BUFFER_FLAG;
+			q6asm_stream_remove_trailing_silence(prtd->audio_client,
+							     prtd->stream_id,
+							     prtd->trailing_samples_drop);
+		}
+
+		if (q6asm_write_async(prtd->audio_client, prtd->stream_id,
+				      len, 0, 0, wflags)) {
+			pr_err_ratelimited("%s: write failed\n", __func__);
+			break;
+		}
+
+		prtd->bytes_sent += len;
+		prtd->in_flight++;
+	}
+
+	if (prtd->draining && !prtd->eos_sent &&
+	    prtd->bytes_sent == prtd->bytes_received) {
+		q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_EOS);
+		prtd->eos_sent = true;
+
+		/*
+		 * The DSP reads well ahead of the decoder. It returns an empty
+		 * buffer when it has decoded everything in front of it.
+		 */
+		if (prtd->partial_drain &&
+		    !q6asm_write_async(prtd->audio_client, prtd->stream_id,
+				       0, 0, 0, 0))
+			prtd->in_flight++;
+	}
+}
+
+static void q6asm_compr_drain_done(struct q6asm_dai_rtd *prtd)
+{
+	/* The next write starts with a new fragment, as in the DSP */
+	prtd->bytes_received = roundup_u64(prtd->bytes_received, prtd->pcm_count);
+	prtd->bytes_sent = prtd->bytes_received;
+	prtd->draining = false;
+	prtd->partial_drain = false;
+	prtd->eos_sent = false;
+	prtd->drain_done = true;
+	queue_work(system_highpri_wq, &prtd->drain_work);
+}
+
+/* Playback time of the decoded data that the DSP holds, up to the early notice */
+static unsigned int q6asm_compr_drain_delay_ms(struct q6asm_dai_rtd *prtd)
+{
+	unsigned int frame, ms;
+
+	switch (prtd->codec.id) {
+	case SND_AUDIOCODEC_MP3:
+		frame = 1152;
+		break;
+	case SND_AUDIOCODEC_FLAC:
+		frame = prtd->codec.options.flac_d.min_blk_size;
+		break;
+	default:
+		frame = 1024;
+		break;
+	}
+
+	if (!prtd->codec.sample_rate)
+		return 0;
+
+	ms = COMPR_DSP_OUTPUT_FRAMES * frame * MSEC_PER_SEC / prtd->codec.sample_rate +
+	     COMPR_DSP_PP_MS;
+
+	return ms > COMPR_DRAIN_EARLY_MS ? ms - COMPR_DRAIN_EARLY_MS : 0;
+}
+
+static bool q6asm_compr_track_decoded(struct q6asm_dai_rtd *prtd)
+{
+	return prtd->state == Q6ASM_STREAM_RUNNING && prtd->partial_drain &&
+	       prtd->eos_sent && !prtd->in_flight && prtd->next_track_stream_id;
+}
+
+/* Called with the lock held, whenever the end of the track may be decoded. */
+static void q6asm_compr_check_track_end(struct q6asm_dai_rtd *prtd)
+{
+	if (!q6asm_compr_track_decoded(prtd))
+		return;
+
+	mod_delayed_work(system_highpri_wq, &prtd->switch_work,
+			 msecs_to_jiffies(q6asm_compr_drain_delay_ms(prtd)));
+}
+
+/*
+ * The track is about to end. The DSP plays the rest and goes on with the other
+ * stream, which was opened for the next track.
+ */
+static void q6asm_compr_switch_track(struct work_struct *work)
+{
+	struct q6asm_dai_rtd *prtd = container_of(to_delayed_work(work),
+						  struct q6asm_dai_rtd, switch_work);
+
+	guard(spinlock_irqsave)(&prtd->lock);
+
+	/* Stopped or paused in the meantime */
+	if (!q6asm_compr_track_decoded(prtd))
+		return;
+
+	prtd->closing_stream_id = prtd->stream_id;
+	prtd->stream_id = prtd->next_track_stream_id;
+	prtd->next_track_stream_id = 0;
+	prtd->initial_samples_drop = prtd->next_initial_samples_drop;
+	prtd->trailing_samples_drop = prtd->next_trailing_samples_drop;
+	prtd->next_initial_samples_drop = 0;
+	prtd->next_trailing_samples_drop = 0;
+
+	q6asm_run_nowait(prtd->audio_client, prtd->stream_id, 0, 0, 0);
+	q6asm_compr_drain_done(prtd);
+}
+
+/*
+ * The core only starts to wait for the end of a drain after the trigger. It
+ * holds the device lock until then.
+ */
+static void q6asm_compr_drain_work(struct work_struct *work)
+{
+	struct q6asm_dai_rtd *prtd = container_of(work, struct q6asm_dai_rtd, drain_work);
+
+	guard(mutex)(&prtd->cstream->device->lock);
+
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		if (!prtd->drain_done)
+			return;
+		prtd->drain_done = false;
+	}
+
+	snd_compr_drain_notify(prtd->cstream);
+}
+
 static void compress_event_handler(uint32_t opcode, uint32_t token,
 				   void *payload, void *priv)
 {
 	struct q6asm_dai_rtd *prtd = priv;
-	struct snd_compr_stream *substream = prtd->cstream;
-	u32 wflags = 0;
-	uint64_t avail;
-	uint32_t bytes_written, bytes_to_write;
-	bool is_last_buffer = false;
 
 	guard(spinlock_irqsave)(&prtd->lock);
 
 	switch (opcode) {
-	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
-		if (!prtd->bytes_sent) {
-			q6asm_stream_remove_initial_silence(prtd->audio_client,
-						    prtd->stream_id,
-						    prtd->initial_samples_drop);
-
-			q6asm_write_async(prtd->audio_client, prtd->stream_id,
-					  prtd->pcm_count, 0, 0, 0);
-			prtd->bytes_sent += prtd->pcm_count;
-		}
-
-		break;
-
 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
-		if (prtd->notify_on_drain) {
-			if (substream->partial_drain) {
-				/*
-				 * Close old stream and make it stale, switch
-				 * the active stream now!
-				 */
-				q6asm_cmd_nowait(prtd->audio_client,
-						 prtd->stream_id,
-						 CMD_CLOSE);
-				/*
-				 * vaild stream ids start from 1, So we are
-				 * toggling this between 1 and 2.
-				 */
-				prtd->stream_id = (prtd->stream_id == 1 ? 2 : 1);
-			}
-
-			snd_compr_drain_notify(prtd->cstream);
-			prtd->notify_on_drain = false;
-
+		if (prtd->closing_stream_id) {
+			/* The end of the last track, the next one plays now */
+			q6asm_cmd_nowait(prtd->audio_client,
+					 prtd->closing_stream_id, CMD_CLOSE);
+			prtd->closing_stream_id = 0;
+			wake_up(&prtd->close_wait);
+		} else if (prtd->eos_sent && !prtd->partial_drain) {
+			prtd->state = Q6ASM_STREAM_STOPPED;
+			q6asm_compr_drain_done(prtd);
 		}
 		break;
 
 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
-
-		bytes_written = token >> ASM_WRITE_TOKEN_LEN_SHIFT;
-		prtd->copied_total += bytes_written;
-		snd_compr_fragment_elapsed(substream);
-
-		if (prtd->state != Q6ASM_STREAM_RUNNING)
+		/* Fragments that come back from a flush */
+		if (!prtd->in_flight)
 			break;
 
-		avail = prtd->bytes_received - prtd->bytes_sent;
-		if (avail > prtd->pcm_count) {
-			bytes_to_write = prtd->pcm_count;
-		} else {
-			if (substream->partial_drain || prtd->notify_on_drain)
-				is_last_buffer = true;
-			bytes_to_write = avail;
-		}
+		prtd->in_flight--;
+		prtd->copied_total += token >> ASM_WRITE_TOKEN_LEN_SHIFT;
 
-		if (bytes_to_write) {
-			if (substream->partial_drain && is_last_buffer) {
-				wflags |= ASM_LAST_BUFFER_FLAG;
-				q6asm_stream_remove_trailing_silence(prtd->audio_client,
-						     prtd->stream_id,
-						     prtd->trailing_samples_drop);
-			}
+		q6asm_compr_send(prtd);
+		q6asm_compr_check_track_end(prtd);
 
-			q6asm_write_async(prtd->audio_client, prtd->stream_id,
-					  bytes_to_write, 0, 0, wflags);
-
-			prtd->bytes_sent += bytes_to_write;
-		}
-
-		if (prtd->notify_on_drain && is_last_buffer)
-			q6asm_cmd_nowait(prtd->audio_client,
-					 prtd->stream_id, CMD_EOS);
-
+		snd_compr_fragment_elapsed(prtd->cstream);
 		break;
 
 	default:
@@ -635,6 +776,10 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
+	/* There is one session, a second user would take it over */
+	if (pdata->compr[stream_id].prtd)
+		return -EBUSY;
+
 	prtd = kzalloc_obj(*prtd);
 	if (!prtd)
 		return -ENOMEM;
@@ -642,7 +787,13 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 	/* DSP expects stream id from 1 */
 	prtd->stream_id = 1;
 
+	prtd->pdata = pdata;
 	prtd->cstream = stream;
+	spin_lock_init(&prtd->lock);
+	init_waitqueue_head(&prtd->close_wait);
+	INIT_WORK(&prtd->drain_work, q6asm_compr_drain_work);
+	INIT_DELAYED_WORK(&prtd->switch_work, q6asm_compr_switch_track);
+
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 					(q6asm_cb)compress_event_handler,
 					prtd, stream_id, LEGACY_PCM_MODE);
@@ -667,8 +818,11 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 		prtd->phys = prtd->dma_buffer.addr | (pdata->sid << 32);
 
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
-	spin_lock_init(&prtd->lock);
+	snd_compr_use_pause_in_draining(stream);
 	runtime->private_data = prtd;
+
+	scoped_guard(mutex, &pdata->compr[stream_id].lock)
+		pdata->compr[stream_id].prtd = prtd;
 
 	return 0;
 
@@ -686,24 +840,35 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct snd_soc_pcm_runtime *rtd = stream->private_data;
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->driver->id;
+	uint32_t closing;
 
-	if (prtd->audio_client) {
-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
-			q6asm_cmd(prtd->audio_client, prtd->stream_id,
-				  CMD_CLOSE);
-			if (prtd->next_track_stream_id) {
-				q6asm_cmd(prtd->audio_client,
-					  prtd->next_track_stream_id,
-					  CMD_CLOSE);
-			}
+	scoped_guard(mutex, &prtd->pdata->compr[id].lock)
+		prtd->pdata->compr[id].prtd = NULL;
 
-			q6asm_unmap_memory_regions(stream->direction,
-					   prtd->audio_client);
-		}
-		snd_dma_free_pages(&prtd->dma_buffer);
-		q6asm_audio_client_free(prtd->audio_client);
-		prtd->audio_client = NULL;
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		prtd->state = Q6ASM_STREAM_IDLE;
+		prtd->in_flight = 0;
+		closing = prtd->closing_stream_id;
+		prtd->closing_stream_id = 0;
 	}
+
+	cancel_delayed_work_sync(&prtd->switch_work);
+
+	if (prtd->opened) {
+		if (closing)
+			q6asm_cmd(prtd->audio_client, closing, CMD_CLOSE);
+		q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+		if (prtd->next_track_stream_id)
+			q6asm_cmd(prtd->audio_client,
+				  prtd->next_track_stream_id, CMD_CLOSE);
+
+		q6asm_unmap_memory_regions(stream->direction,
+					   prtd->audio_client);
+	}
+	cancel_work_sync(&prtd->drain_work);
+	q6asm_audio_client_free(prtd->audio_client);
+	snd_dma_free_pages(&prtd->dma_buffer);
 	q6routing_stream_close(rtd->dai_link->id, stream->direction);
 	kfree(prtd);
 
@@ -944,6 +1109,10 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
+	/* The next track of a gapless stream has to use the same settings */
+	if (prtd->opened)
+		return -EBUSY;
+
 	prtd->periods = runtime->fragments;
 	prtd->pcm_count = runtime->fragment_size;
 	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
@@ -989,7 +1158,8 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		goto q6_err;
 	}
 
-	prtd->state = Q6ASM_STREAM_RUNNING;
+	prtd->state = Q6ASM_STREAM_STOPPED;
+	prtd->opened = true;
 
 	return 0;
 
@@ -1008,45 +1178,93 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	int ret = 0;
 
+	guard(spinlock_irqsave)(&prtd->lock);
+
+	/* Once the next track is announced, the values are meant for it */
 	switch (metadata->key) {
 	case SNDRV_COMPRESS_ENCODER_PADDING:
-		prtd->trailing_samples_drop = metadata->value[0];
+		if (prtd->next_track_stream_id)
+			prtd->next_trailing_samples_drop = metadata->value[0];
+		else
+			prtd->trailing_samples_drop = metadata->value[0];
 		break;
 	case SNDRV_COMPRESS_ENCODER_DELAY:
-		prtd->initial_samples_drop = metadata->value[0];
-		if (prtd->next_track_stream_id) {
-			ret = q6asm_open_write(prtd->audio_client,
-					       prtd->next_track_stream_id,
-					       prtd->codec.id,
-					       prtd->codec.profile,
-					       prtd->bits_per_sample,
-				       true);
-			if (ret < 0) {
-				dev_err(component->dev, "q6asm_open_write failed\n");
-				return ret;
-			}
-			ret = __q6asm_dai_compr_set_codec_params(component, stream,
-								 &prtd->codec,
-								 prtd->next_track_stream_id);
-			if (ret < 0) {
-				dev_err(component->dev, "q6asm_open_write failed\n");
-				return ret;
-			}
-
-			ret = q6asm_stream_remove_initial_silence(prtd->audio_client,
-						    prtd->next_track_stream_id,
-						    prtd->initial_samples_drop);
-			prtd->next_track_stream_id = 0;
-
-		}
-
+		if (prtd->next_track_stream_id)
+			prtd->next_initial_samples_drop = metadata->value[0];
+		else
+			prtd->initial_samples_drop = metadata->value[0];
 		break;
 	default:
-		ret = -EINVAL;
-		break;
+		return -EINVAL;
 	}
+
+	return 0;
+}
+
+/* Open the second stream of the session for the next track */
+static int q6asm_compr_next_track(struct snd_soc_component *component,
+				  struct snd_compr_stream *stream)
+{
+	struct q6asm_dai_rtd *prtd = stream->runtime->private_data;
+	struct snd_codec codec = prtd->codec;
+	int id, ret;
+
+	/* Still open if the end of the track was flushed */
+	if (prtd->next_track_stream_id)
+		return 0;
+
+	/* A short track may start before the one before it has ended */
+	if (!wait_event_timeout(prtd->close_wait,
+				!READ_ONCE(prtd->closing_stream_id), 2 * HZ))
+		return -ETIMEDOUT;
+
+	id = prtd->stream_id == 1 ? 2 : 1;
+
+	ret = q6asm_open_write(prtd->audio_client, id, codec.id, codec.profile,
+			       prtd->bits_per_sample, true);
+	if (ret)
+		return ret;
+
+	ret = __q6asm_dai_compr_set_codec_params(component, stream, &codec, id);
+	if (ret) {
+		q6asm_cmd(prtd->audio_client, id, CMD_CLOSE);
+		return ret;
+	}
+
+	guard(spinlock_irqsave)(&prtd->lock);
+	prtd->next_initial_samples_drop = 0;
+	prtd->next_trailing_samples_drop = 0;
+	prtd->next_track_stream_id = id;
+
+	return 0;
+}
+
+static int q6asm_compr_stop(struct q6asm_dai_rtd *prtd)
+{
+	uint32_t closing;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
+		prtd->state = Q6ASM_STREAM_STOPPED;
+		prtd->in_flight = 0;
+		prtd->draining = false;
+		prtd->partial_drain = false;
+		prtd->eos_sent = false;
+		prtd->drain_done = false;
+		closing = prtd->closing_stream_id;
+		prtd->closing_stream_id = 0;
+	}
+
+	q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
+	if (closing)
+		q6asm_cmd(prtd->audio_client, closing, CMD_CLOSE);
+	ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_FLUSH);
+
+	guard(spinlock_irqsave)(&prtd->lock);
+	prtd->bytes_received = 0;
+	prtd->bytes_sent = 0;
+	prtd->copied_total = 0;
 
 	return ret;
 }
@@ -1064,23 +1282,37 @@ static int q6asm_dai_compr_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
 				       0, 0, 0);
+		if (ret)
+			break;
+
+		scoped_guard(spinlock_irqsave, &prtd->lock) {
+			prtd->state = Q6ASM_STREAM_RUNNING;
+			q6asm_compr_send(prtd);
+			q6asm_compr_check_track_end(prtd);
+		}
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
-				       CMD_EOS);
+		ret = q6asm_compr_stop(prtd);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
-				       CMD_PAUSE);
+		scoped_guard(spinlock_irqsave, &prtd->lock)
+			prtd->state = Q6ASM_STREAM_STOPPED;
+
+		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
 		break;
 	case SND_COMPR_TRIGGER_NEXT_TRACK:
-		prtd->next_track = true;
-		prtd->next_track_stream_id = (prtd->stream_id == 1 ? 2 : 1);
+		ret = q6asm_compr_next_track(component, stream);
 		break;
 	case SND_COMPR_TRIGGER_DRAIN:
 	case SND_COMPR_TRIGGER_PARTIAL_DRAIN:
-		prtd->notify_on_drain = true;
+		scoped_guard(spinlock_irqsave, &prtd->lock) {
+			prtd->draining = true;
+			prtd->partial_drain = cmd == SND_COMPR_TRIGGER_PARTIAL_DRAIN &&
+					      prtd->next_track_stream_id;
+			q6asm_compr_send(prtd);
+			q6asm_compr_check_track_end(prtd);
+		}
 		break;
 	default:
 		ret = -EINVAL;
@@ -1098,11 +1330,12 @@ static int q6asm_dai_compr_pointer(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	uint64_t temp_copied_total;
 
-	guard(spinlock_irqsave)(&prtd->lock);
+	scoped_guard(spinlock_irqsave, &prtd->lock)
+		tstamp->copied_total = prtd->copied_total;
 
-	tstamp->copied_total = prtd->copied_total;
 	temp_copied_total = tstamp->copied_total;
-	tstamp->byte_offset = do_div(temp_copied_total, prtd->pcm_size);
+	if (prtd->pcm_size)
+		tstamp->byte_offset = do_div(temp_copied_total, prtd->pcm_size);
 
 	return 0;
 }
@@ -1113,27 +1346,15 @@ static int q6asm_compr_copy(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	u32 wflags = 0;
-	uint64_t avail, bytes_in_flight = 0;
+	uint64_t received;
+	u32 app_pointer;
 	void *dstn;
 	size_t copy;
-	u32 app_pointer;
-	uint64_t bytes_received;
-	uint64_t temp_bytes_received;
 
-	bytes_received = prtd->bytes_received;
-	temp_bytes_received = bytes_received;
+	scoped_guard(spinlock_irqsave, &prtd->lock)
+		received = prtd->bytes_received;
 
-	/**
-	 * Make sure that next track data pointer is aligned at 32 bit boundary
-	 * This is a Mandatory requirement from DSP data buffers alignment
-	 */
-	if (prtd->next_track) {
-		bytes_received = ALIGN(prtd->bytes_received, prtd->pcm_count);
-		temp_bytes_received = bytes_received;
-	}
-
-	app_pointer = do_div(temp_bytes_received, prtd->pcm_size);
+	app_pointer = do_div(received, prtd->pcm_size);
 	dstn = prtd->dma_buffer.area + app_pointer;
 
 	if (count < prtd->pcm_size - app_pointer) {
@@ -1150,29 +1371,8 @@ static int q6asm_compr_copy(struct snd_soc_component *component,
 
 	guard(spinlock_irqsave)(&prtd->lock);
 
-	bytes_in_flight = prtd->bytes_received - prtd->copied_total;
-
-	if (prtd->next_track) {
-		prtd->next_track = false;
-		prtd->copied_total = ALIGN(prtd->copied_total, prtd->pcm_count);
-		prtd->bytes_sent = ALIGN(prtd->bytes_sent, prtd->pcm_count);
-	}
-
-	prtd->bytes_received = bytes_received + count;
-
-	/* Kick off the data to dsp if its starving!! */
-	if (prtd->state == Q6ASM_STREAM_RUNNING && (bytes_in_flight == 0)) {
-		uint32_t bytes_to_write = prtd->pcm_count;
-
-		avail = prtd->bytes_received - prtd->bytes_sent;
-
-		if (avail < prtd->pcm_count)
-			bytes_to_write = avail;
-
-		q6asm_write_async(prtd->audio_client, prtd->stream_id,
-				  bytes_to_write, 0, 0, wflags);
-		prtd->bytes_sent += bytes_to_write;
-	}
+	prtd->bytes_received += count;
+	q6asm_compr_send(prtd);
 
 	return count;
 }
@@ -1354,11 +1554,14 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	struct device_node *node = dev->of_node;
 	struct of_phandle_args args;
 	struct q6asm_dai_data *pdata;
-	int rc;
+	int rc, i;
 
 	pdata = devm_kzalloc(dev, sizeof(*pdata), GFP_KERNEL);
 	if (!pdata)
 		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(pdata->compr); i++)
+		mutex_init(&pdata->compr[i].lock);
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
 	if (rc < 0)
