@@ -829,6 +829,12 @@ static int ispif_set_stream(struct v4l2_subdev *sd, int enable)
 		}
 
 		ispif_select_csid(ispif, intf, csid, vfe, 1);
+		if (intf == PIX0) {
+			u32 val = readl_relaxed(ispif->base + ISPIF_VFE_m_CTRL_0(vfe));
+
+			val |= ISPIF_VFE_m_CTRL_0_PIX0_LINE_BUF_EN;
+			writel_relaxed(val, ispif->base + ISPIF_VFE_m_CTRL_0(vfe));
+		}
 		ispif_select_cid(ispif, intf, cid, vfe, 1);
 		ispif_config_irq(ispif, intf, vfe, 1);
 		if (camss->res->version == CAMSS_8x96 ||
