@@ -58,6 +58,10 @@
 #define ASM_DATA_CMD_REMOVE_INITIAL_SILENCE	0x00010D67
 #define ASM_DATA_CMD_REMOVE_TRAILING_SILENCE	0x00010D68
 #define ASM_STREAM_CMD_SET_PP_PARAMS_V2		0x00010DA1
+#define ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2	0x00010DCF
+#define ASM_SESSION_CMDRSP_GET_MTMX_STRTR_PARAMS_V2	0x00010DD0
+#define ASM_SESSION_MTMX_STRTR_MODULE_ID_AVSYNC	0x00010DC6
+#define ASM_SESSION_MTMX_STRTR_PARAM_SESSION_TIME_V3	0x00012F0B
 #define ASM_MODULE_ID_VOL_CTRL			0x00010BFE
 #define ASM_PARAM_ID_MULTICHANNEL_GAIN		0x00010713
 
@@ -135,6 +139,34 @@ struct asm_param_hdr {
 	u32 param_id;
 	u16 param_size;
 	u16 reserved;
+} __packed;
+
+struct asm_session_cmd_get_mtmx_strtr_params_v2 {
+	/* Payload address and memory map handle, all 0 for data in the packet */
+	u32 data_payload_addr_lsw;
+	u32 data_payload_addr_msw;
+	u32 mem_map_handle;
+	u32 direction;
+	u32 module_id;
+	u32 param_id;
+	u32 param_max_size;
+} __packed;
+
+struct asm_session_time_v3 {
+	/* All in microseconds */
+	u32 session_time_lsw;
+	u32 session_time_msw;
+	u32 absolute_time_lsw;
+	u32 absolute_time_msw;
+	u32 time_stamp_lsw;
+	u32 time_stamp_msw;
+	u32 flags;
+} __packed;
+
+struct asm_session_time_v3_rsp {
+	u32 status;
+	struct asm_param_hdr param;
+	struct asm_session_time_v3 time;
 } __packed;
 
 struct asm_channel_gain {
@@ -319,6 +351,7 @@ struct audio_client {
 	struct aprv2_ibasic_rsp_result_t result;
 	/* Opcode q6asm_ac_send_cmd_sync() is waiting for */
 	uint32_t sync_opcode;
+	u64 session_time;
 	int perf_mode;
 	struct q6asm *q6asm;
 	struct device *dev;
@@ -703,6 +736,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
 		case ASM_DATA_CMD_REMOVE_TRAILING_SILENCE:
 		case ASM_STREAM_CMD_SET_PP_PARAMS_V2:
+		case ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2:
 			if (result->status != 0) {
 				dev_err(ac->dev,
 					"cmd = 0x%x returned error = 0x%x\n",
@@ -790,6 +824,18 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	case ASM_DATA_EVENT_RENDERED_EOS:
 		client_event = ASM_CLIENT_EVENT_CMD_EOS_DONE;
 		break;
+	case ASM_SESSION_CMDRSP_GET_MTMX_STRTR_PARAMS_V2: {
+		const struct asm_session_time_v3_rsp *rsp = data->payload;
+
+		if (data->payload_size < sizeof(*rsp))
+			goto done;
+
+		ac->session_time = ((u64)rsp->time.session_time_msw << 32) |
+				   rsp->time.session_time_lsw;
+		q6asm_set_result(ac, ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2,
+				 rsp->status);
+		goto done;
+	}
 	}
 
 	if (ac->cb)
@@ -934,12 +980,12 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_alloc);
 
-static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
+static int __q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 {
 	struct apr_hdr *hdr = &pkt->hdr;
 	int rc;
 
-	guard(mutex)(&ac->cmd_lock);
+	lockdep_assert_held(&ac->cmd_lock);
 
 	ac->result.opcode = 0;
 	ac->result.status = 0;
@@ -967,6 +1013,13 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 out:
 	WRITE_ONCE(ac->sync_opcode, 0);
 	return rc;
+}
+
+static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
+{
+	guard(mutex)(&ac->cmd_lock);
+
+	return __q6asm_ac_send_cmd_sync(ac, pkt);
 }
 
 /**
@@ -1431,6 +1484,46 @@ int q6asm_set_volume(struct audio_client *ac, uint32_t stream_id,
 	return q6asm_ac_send_cmd_sync(ac, pkt);
 }
 EXPORT_SYMBOL_GPL(q6asm_set_volume);
+
+/**
+ * q6asm_get_session_time() - get how long the session has been playing
+ *
+ * @ac: audio client pointer
+ * @stream_id: stream id
+ * @usecs: filled with the time in microseconds
+ *
+ * Return: Will be an negative value on error or zero on success
+ */
+int q6asm_get_session_time(struct audio_client *ac, uint32_t stream_id, u64 *usecs)
+{
+	struct asm_session_cmd_get_mtmx_strtr_params_v2 *get;
+	struct apr_pkt *pkt;
+	int rc, pkt_size = APR_HDR_SIZE + sizeof(*get);
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	get = p + APR_HDR_SIZE;
+
+	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+
+	pkt->hdr.opcode = ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2;
+	get->module_id = ASM_SESSION_MTMX_STRTR_MODULE_ID_AVSYNC;
+	get->param_id = ASM_SESSION_MTMX_STRTR_PARAM_SESSION_TIME_V3;
+	get->param_max_size = sizeof(struct asm_param_hdr) +
+			      sizeof(struct asm_session_time_v3);
+
+	guard(mutex)(&ac->cmd_lock);
+
+	rc = __q6asm_ac_send_cmd_sync(ac, pkt);
+	if (!rc)
+		*usecs = ac->session_time;
+
+	return rc;
+}
+EXPORT_SYMBOL_GPL(q6asm_get_session_time);
 
 static int q6asm_stream_remove_silence(struct audio_client *ac, uint32_t stream_id,
 				       uint32_t cmd,

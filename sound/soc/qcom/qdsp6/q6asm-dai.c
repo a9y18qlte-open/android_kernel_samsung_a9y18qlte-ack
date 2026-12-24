@@ -95,6 +95,7 @@ struct q6asm_dai_rtd {
 	wait_queue_head_t close_wait;
 	unsigned int in_flight;
 	bool opened;
+	bool started;
 	bool draining;
 	bool partial_drain;
 	bool eos_sent;
@@ -1266,6 +1267,7 @@ static int q6asm_compr_stop(struct q6asm_dai_rtd *prtd)
 
 	scoped_guard(spinlock_irqsave, &prtd->lock) {
 		prtd->state = Q6ASM_STREAM_STOPPED;
+		prtd->started = false;
 		prtd->in_flight = 0;
 		prtd->draining = false;
 		prtd->partial_drain = false;
@@ -1308,6 +1310,7 @@ static int q6asm_dai_compr_trigger(struct snd_soc_component *component,
 
 		scoped_guard(spinlock_irqsave, &prtd->lock) {
 			prtd->state = Q6ASM_STREAM_RUNNING;
+			prtd->started = true;
 			q6asm_compr_send(prtd);
 			q6asm_compr_check_track_end(prtd);
 		}
@@ -1350,13 +1353,26 @@ static int q6asm_dai_compr_pointer(struct snd_soc_component *component,
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	uint64_t temp_copied_total;
+	uint32_t stream_id;
+	u64 usecs = 0;
+	bool started;
 
-	scoped_guard(spinlock_irqsave, &prtd->lock)
+	scoped_guard(spinlock_irqsave, &prtd->lock) {
 		tstamp->copied_total = prtd->copied_total;
+		stream_id = prtd->stream_id;
+		started = prtd->started;
+	}
 
 	temp_copied_total = tstamp->copied_total;
 	if (prtd->pcm_size)
 		tstamp->byte_offset = do_div(temp_copied_total, prtd->pcm_size);
+
+	tstamp->sampling_rate = prtd->codec.sample_rate;
+
+	/* The session time belongs to the last playback until the next start */
+	if (started && !q6asm_get_session_time(prtd->audio_client, stream_id, &usecs))
+		tstamp->pcm_io_frames = mul_u64_u32_div(usecs, tstamp->sampling_rate,
+							USEC_PER_SEC);
 
 	return 0;
 }

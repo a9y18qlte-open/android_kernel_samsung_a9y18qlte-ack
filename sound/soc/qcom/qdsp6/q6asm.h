@@ -151,6 +151,7 @@ int q6asm_stream_media_format_block_aac(struct audio_client *ac,
 					struct q6asm_aac_cfg *cfg);
 int q6asm_set_volume(struct audio_client *ac, uint32_t stream_id,
 		     u32 left, u32 right);
+int q6asm_get_session_time(struct audio_client *ac, uint32_t stream_id, u64 *usecs);
 int q6asm_run(struct audio_client *ac, uint32_t stream_id, uint32_t flags,
 	      uint32_t msw_ts, uint32_t lsw_ts);
 int q6asm_run_nowait(struct audio_client *ac, uint32_t stream_id,
