@@ -9,7 +9,7 @@
  * V4L2_CID_SATURATION, where 128 leaves the colours unchanged.
  */
 
-/* Integer, in 10-bit sensor units */
+/* Integer, in 10-bit sensor units, sensor white stays at full scale */
 #define V4L2_CID_QCOM_CAMSS_BLACK_LEVEL		(V4L2_CID_USER_QCOM_CAMSS_BASE + 0)
 
 /* __u16[3], red, green and blue gain, 128 is a gain of 1.0 */

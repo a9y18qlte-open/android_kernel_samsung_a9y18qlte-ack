@@ -221,6 +221,7 @@
 
 #define VFE_0_DEMUX_CFG_PERIOD_BAYER		0x1
 #define VFE_0_DEMUX_GAIN_BAYER10		(0x400 | 0x400 << 16)
+#define VFE_0_INPUT_BIAS_BAYER10		24
 #define VFE_0_DEMUX_RIGHT_GAIN_0		0x56c
 #define VFE_0_DEMUX_RIGHT_GAIN_1		0x570
 
@@ -933,7 +934,7 @@ static void vfe_isp_write_regs(struct vfe_isp *isp, const struct vfe_isp_cfg *cf
 {
 	static const u8 order[3] = { 1, 2, 0 };
 	struct vfe_device *vfe = isp->vfe;
-	u32 black = cfg->black_level << 4;
+	u32 black = max_t(int, (cfg->black_level << 4) - VFE_0_INPUT_BIAS_BAYER10, 0);
 	u32 chroma = cfg->saturation * 112 / 128;
 	unsigned int i, j;
 
