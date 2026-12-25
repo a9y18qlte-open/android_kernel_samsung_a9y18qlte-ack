@@ -669,6 +669,25 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+static int venc_set_perf_mode(struct venus_inst *inst)
+{
+	u32 max_load = inst->core->res->max_quality_load;
+	u32 mode = HFI_VENC_PERFMODE_MAX_QUALITY;
+	u64 load;
+
+	if (!max_load)
+		return 0;
+
+	load = (u64)(ALIGN(inst->width, 16) / 16) *
+	       (ALIGN(inst->height, 16) / 16) * inst->fps;
+	if (load > max_load &&
+	    inst->controls.enc.bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
+		mode = HFI_VENC_PERFMODE_POWER_SAVE;
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_PERF_MODE,
+					&mode);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -687,6 +706,10 @@ static int venc_set_properties(struct venus_inst *inst)
 	int ret;
 
 	ret = venus_helper_set_work_mode(inst);
+	if (ret)
+		return ret;
+
+	ret = venc_set_perf_mode(inst);
 	if (ret)
 		return ret;
 

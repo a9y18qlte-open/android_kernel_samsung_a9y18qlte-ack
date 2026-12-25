@@ -972,6 +972,7 @@ static const struct venus_resources sdm660_res = {
 	.vcodec_clks_num = 1,
 	.vcodec_num = 1,
 	.max_load = 1036800,
+	.max_quality_load = 489600,	/* 1080p@60 */
 	.hfi_version = HFI_VERSION_3XX,
 	.vmem_id = VIDC_RESOURCE_NONE,
 	.vmem_size = 0,
