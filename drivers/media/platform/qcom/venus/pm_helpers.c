@@ -317,12 +317,23 @@ static int vcodec_domains_get_v1(struct venus_core *core)
 		.num_pd_names = res->vcodec_pmdomains_num,
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
+	const struct dev_pm_domain_attach_data opp_pd_data = {
+		.pd_names = res->opp_pmdomain,
+		.num_pd_names = res->opp_pmdomain_num,
+		.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
+	};
+	int ret;
 
-	if (!res->vcodec_pmdomains)
+	/* A single power domain is attached by the driver core */
+	if (!res->vcodec_pmdomains || dev->pm_domain)
 		return 0;
 
-	return devm_pm_domain_attach_list(dev, &vcodec_data,
-					  &core->pmdomains);
+	ret = devm_pm_domain_attach_list(dev, &vcodec_data, &core->pmdomains);
+	if (ret < 0 || !res->opp_pmdomain)
+		return ret;
+
+	return devm_pm_domain_attach_list(dev, &opp_pd_data,
+					  &core->opp_pmdomain);
 }
 
 static int core_get_v1(struct venus_core *core)
@@ -330,10 +341,6 @@ static int core_get_v1(struct venus_core *core)
 	const struct venus_resources *res = core->res;
 	struct device *dev = core->dev;
 	int ret;
-
-	ret = vcodec_domains_get_v1(core);
-	if (ret < 0)
-		return ret;
 
 	ret = core_clks_get(core);
 	if (ret)
@@ -343,7 +350,17 @@ static int core_get_v1(struct venus_core *core)
 	if (ret)
 		return ret;
 
-	if (!res->vcodec_pmdomains)
+	ret = vcodec_domains_get_v1(core);
+	if (ret < 0)
+		return ret;
+
+	if (core->opp_pmdomain) {
+		ret = devm_pm_opp_of_add_table(dev);
+		if (ret)
+			return ret;
+	}
+
+	if (!core->pmdomains)
 		return 0;
 
 	ret = vcodec_clks_get(core, dev, core->vcodec_clks,
@@ -360,7 +377,7 @@ static int vcodec_domains_enable(struct venus_core *core)
 	struct device *pd_dev;
 	int i = 0, ret;
 
-	if (!res->vcodec_pmdomains)
+	if (!core->pmdomains)
 		return 0;
 
 	for (; i < res->vcodec_pmdomains_num; i++) {
@@ -385,7 +402,7 @@ static void vcodec_domains_disable(struct venus_core *core)
 	struct device *pd_dev;
 	int i = res->vcodec_pmdomains_num;
 
-	if (!res->vcodec_pmdomains)
+	if (!core->pmdomains)
 		return;
 
 	while (i--) {
@@ -433,7 +450,7 @@ static int core_power_v1(struct venus_core *core, int on)
 		if (ret)
 			goto fail_pmdomains;
 
-		if (!core->res->vcodec_pmdomains)
+		if (!core->pmdomains)
 			return 0;
 
 		ret = vcodec_clks_enable(core, core->vcodec_clks);
@@ -445,7 +462,7 @@ static int core_power_v1(struct venus_core *core, int on)
 			goto fail_vcodec_clks;
 
 	} else {
-		if (core->res->vcodec_pmdomains) {
+		if (core->pmdomains) {
 			vcodec_domains_set_hw(core, false);
 			vcodec_clks_disable(core, core->vcodec_clks);
 		}
