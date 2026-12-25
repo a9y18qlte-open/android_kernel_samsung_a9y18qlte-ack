@@ -8,6 +8,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/v4l2-ioctl.h>
@@ -22,7 +23,6 @@
 #include "pm_helpers.h"
 
 #define NUM_B_FRAMES_MAX	4
-#define VENC_INPUT_FPS_WINDOW	16
 #define VENC_PERF_MODE_MIN_FPS	60
 
 /*
@@ -671,11 +671,16 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+static int venc_cmp_gap(const void *a, const void *b)
+{
+	return cmp_int(*(const u64 *)a, *(const u64 *)b);
+}
+
 static void venc_update_input_fps(struct venus_inst *inst, u64 timestamp)
 {
 	struct hfi_framerate frate;
 	u64 last = inst->input_ts;
-	u64 fps;
+	u64 fps, gap;
 
 	inst->input_ts = timestamp;
 	if (!last || timestamp <= last) {
@@ -683,14 +688,15 @@ static void venc_update_input_fps(struct venus_inst *inst, u64 timestamp)
 		return;
 	}
 
-	if (!inst->input_count++)
-		inst->input_gap = U64_MAX;
-	inst->input_gap = min(inst->input_gap, timestamp - last);
+	inst->input_gaps[inst->input_count++] = timestamp - last;
 	if (inst->input_count < VENC_INPUT_FPS_WINDOW)
 		return;
 
 	inst->input_count = 0;
-	fps = div64_u64(NSEC_PER_SEC + inst->input_gap / 2, inst->input_gap);
+	sort(inst->input_gaps, VENC_INPUT_FPS_WINDOW, sizeof(u64),
+	     venc_cmp_gap, NULL);
+	gap = inst->input_gaps[VENC_INPUT_FPS_WINDOW / 4];
+	fps = div64_u64(NSEC_PER_SEC + gap / 2, gap);
 	fps = min_t(u64, fps, VENUS_MAX_FPS);
 	if (fps <= inst->fps + inst->fps / 5)
 		return;

@@ -30,6 +30,7 @@
 #define VIDC_MAX_HIER_CODING_LAYER 6
 
 #define VENUS_MAX_FPS			240
+#define VENC_INPUT_FPS_WINDOW		16
 
 #define VENUS_NP_RESERVE_IOVA_START	0x0
 #define VENUS_NP_RESERVE_IOVA_SIZE	0x25800000
@@ -458,7 +459,7 @@ enum venus_inst_modes {
  * @payloads:		cache plane payload to use it for clock/BW scaling
  * @fps:		holds current FPS
  * @input_ts:	timestamp of the last input buffer of an encoder
- * @input_gap:	shortest time between input buffers of the current window
+ * @input_gaps:	times between the input buffers of the current window
  * @input_count:	number of input buffers in the current window
  * @timeperframe:	holds current time per frame structure
  * @fmt_out:	a reference to output format structure
@@ -538,7 +539,7 @@ struct venus_inst {
 	unsigned long payloads[VIDEO_MAX_FRAME];
 	u64 fps;
 	u64 input_ts;
-	u64 input_gap;
+	u64 input_gaps[VENC_INPUT_FPS_WINDOW];
 	u32 input_count;
 	struct v4l2_fract timeperframe;
 	const struct venus_format *fmt_out;
