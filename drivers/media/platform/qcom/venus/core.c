@@ -693,6 +693,8 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 	int ret;
 
 	ret = hfi_core_suspend(core);
+	if (ret == -ETIMEDOUT)
+		return -EBUSY;
 	if (ret)
 		return ret;
 
