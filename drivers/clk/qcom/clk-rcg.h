@@ -153,6 +153,8 @@ extern const struct clk_ops clk_dyn_rcg_ops;
  * @mnd_width: number of bits in m/n/d values
  * @hid_width: number of bits in half integer divider
  * @safe_src_index: safe src index value
+ * @rate_src: only source to change the rate of with CLK_SET_RATE_PARENT, 0 for
+ *	      every source
  * @parent_map: map from software's parent index to hardware's src_sel field
  * @freq_tbl: frequency table
  * @freq_multi_tbl: frequency table for clocks reachable with multiple RCGs conf
@@ -166,6 +168,7 @@ struct clk_rcg2 {
 	u8			mnd_width;
 	u8			hid_width;
 	u8			safe_src_index;
+	u8			rate_src;
 	const struct parent_map	*parent_map;
 	union {
 		const struct freq_tbl		*freq_tbl;

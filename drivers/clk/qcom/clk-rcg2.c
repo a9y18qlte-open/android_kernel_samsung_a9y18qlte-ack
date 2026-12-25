@@ -258,7 +258,8 @@ static int _freq_tbl_determine_rate(struct clk_hw *hw, const struct freq_tbl *f,
 	if (!p)
 		return -EINVAL;
 
-	if (clk_flags & CLK_SET_RATE_PARENT) {
+	if (clk_flags & CLK_SET_RATE_PARENT &&
+	    (!rcg->rate_src || rcg->rate_src == f->src)) {
 		rate = f->freq;
 		if (f->pre_div) {
 			if (!rate)
