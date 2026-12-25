@@ -37,7 +37,6 @@
 #define IMX576_CHIP_ID			0x0576
 
 #define IMX576_EXPOSURE_MIN		8
-#define IMX576_EXPOSURE_OFFSET		22
 #define IMX576_EXPOSURE_STEP		1
 #define IMX576_EXPOSURE_DEFAULT		0x0648
 
@@ -46,8 +45,7 @@
 #define IMX576_ANA_GAIN_STEP		1
 #define IMX576_ANA_GAIN_DEFAULT		0
 
-#define IMX576_LINE_LENGTH		6144
-#define IMX576_VBLANK_DEF		4387
+#define IMX576_LINE_LENGTH_MIN		3160
 
 /* FIXME: Exact VBLANK limit unknown (no datasheet). */
 #define IMX576_VBLANK_MAX		32420
@@ -73,12 +71,64 @@ static const struct v4l2_rect imx576_active_area = {
 struct imx576_mode {
 	u32 width;
 	u32 height;
+	struct v4l2_rect crop;
 	bool binned;
+	u32 line_length;
+	u32 frame_length;
+	u32 exposure_offset;
+	u16 reg_3f80;
 };
 
 static const struct imx576_mode imx576_modes[] = {
-	{ .width = 5760, .height = 4312, .binned = false },
-	{ .width = 2880, .height = 2154, .binned = true },
+	{
+		.width = 5760,
+		.height = 4312,
+		.crop = { .left = 16, .top = 136, .width = 5760, .height = 4312 },
+		.line_length = 6144,
+		.frame_length = 4387,
+		.exposure_offset = 22,
+		.reg_3f80 = 0x0172,
+	},
+	{
+		.width = 2880,
+		.height = 2154,
+		.crop = { .left = 16, .top = 138, .width = 5760, .height = 4308 },
+		.binned = true,
+		.line_length = 6144,
+		.frame_length = 4387,
+		.exposure_offset = 22,
+		.reg_3f80 = 0x0230,
+	},
+	{
+		.width = 2880,
+		.height = 1620,
+		.crop = { .left = 16, .top = 672, .width = 5760, .height = 3240 },
+		.binned = true,
+		.line_length = 4400,
+		.frame_length = 3080,
+		.exposure_offset = 64,
+		.reg_3f80 = 0x03e8,
+	},
+	{
+		.width = 1920,
+		.height = 1080,
+		.crop = { .left = 976, .top = 1208, .width = 3840, .height = 2160 },
+		.binned = true,
+		.line_length = 3160,
+		.frame_length = 2145,
+		.exposure_offset = 64,
+		.reg_3f80 = 0x03e8,
+	},
+	{
+		.width = 1280,
+		.height = 720,
+		.crop = { .left = 1616, .top = 1568, .width = 2560, .height = 1440 },
+		.binned = true,
+		.line_length = 3160,
+		.frame_length = 1072,
+		.exposure_offset = 64,
+		.reg_3f80 = 0x03e8,
+	},
 };
 
 static const char * const imx576_supply_names[] = {
@@ -357,6 +407,13 @@ static inline struct imx576 *to_imx576(struct v4l2_subdev *sd)
 	return container_of_const(sd, struct imx576, sd);
 }
 
+static const struct imx576_mode *
+imx576_find_mode(const struct v4l2_mbus_framefmt *fmt)
+{
+	return v4l2_find_nearest_size(imx576_modes, ARRAY_SIZE(imx576_modes),
+				      width, height, fmt->width, fmt->height);
+}
+
 static int imx576_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx576 *imx576 = container_of_const(ctrl->handler,
@@ -369,13 +426,14 @@ static int imx576_set_ctrl(struct v4l2_ctrl *ctrl)
 	fmt = v4l2_subdev_state_get_format(state, 0);
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
+		s64 max = fmt->height + ctrl->val -
+			  imx576_find_mode(fmt)->exposure_offset;
+
 		/* Honour the VBLANK limits when setting exposure */
 		ret = __v4l2_ctrl_modify_range(imx576->exposure,
-					       IMX576_EXPOSURE_MIN,
-					       fmt->height + ctrl->val -
-					       IMX576_EXPOSURE_OFFSET,
+					       IMX576_EXPOSURE_MIN, max,
 					       IMX576_EXPOSURE_STEP,
-					       IMX576_EXPOSURE_DEFAULT);
+					       min(max, IMX576_EXPOSURE_DEFAULT));
 		if (ret)
 			return ret;
 	}
@@ -434,9 +492,7 @@ static int imx576_set_pad_format(struct v4l2_subdev *sd,
 	struct v4l2_rect *crop;
 	int ret;
 
-	mode = v4l2_find_nearest_size(imx576_modes, ARRAY_SIZE(imx576_modes),
-				      width, height, fmt->format.width,
-				      fmt->format.height);
+	mode = imx576_find_mode(&fmt->format);
 	fmt->format.width = mode->width;
 	fmt->format.height = mode->height;
 	fmt->format.code = imx576_mbus_codes[0];
@@ -451,11 +507,11 @@ static int imx576_set_pad_format(struct v4l2_subdev *sd,
 	*format = fmt->format;
 
 	crop = v4l2_subdev_state_get_crop(sd_state, 0);
-	*crop = imx576_active_area;
+	*crop = mode->crop;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
-		u32 vblank_def = IMX576_VBLANK_DEF - mode->height;
-		u32 hblank = IMX576_LINE_LENGTH - mode->width;
+		u32 vblank_def = mode->frame_length - mode->height;
+		u32 hblank = mode->line_length - mode->width;
 
 		ret = __v4l2_ctrl_modify_range(imx576->vblank, vblank_def,
 					       IMX576_VBLANK_MAX, 1, vblank_def);
@@ -518,37 +574,54 @@ static int imx576_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int imx576_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *sd_state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	if (fie->index > 0 || fie->code != imx576_mbus_codes[0])
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(imx576_modes); i++) {
+		const struct imx576_mode *mode = &imx576_modes[i];
+
+		if (fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		fie->interval.numerator = mode->line_length * mode->frame_length;
+		fie->interval.denominator = IMX576_PIXEL_RATE;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static int imx576_set_window(struct imx576 *imx576,
 			     struct v4l2_subdev_state *state)
 {
-	const struct v4l2_rect *crop;
 	const struct v4l2_mbus_framefmt *format;
+	const struct imx576_mode *mode;
+	const struct v4l2_rect *crop;
+	u32 x_offset, y_start;
 	bool binned;
 	int ret = 0;
-	s32 x_start, y_start;
-	u32 height;
 
-	crop = v4l2_subdev_state_get_crop(state, 0);
 	format = v4l2_subdev_state_get_format(state, 0);
-	binned = format->width < crop->width;
+	mode = imx576_find_mode(format);
+	crop = &mode->crop;
+	binned = mode->binned;
 
 	/* Line length */
-	cci_write(imx576->regmap, CCS_R_LINE_LENGTH_PCK, IMX576_LINE_LENGTH,
+	cci_write(imx576->regmap, CCS_R_LINE_LENGTH_PCK, mode->line_length,
 		  &ret);
 
 	/* Imaging area */
-	x_start = crop->left - imx576_active_area.left;
+	x_offset = (crop->left - imx576_active_area.left) / (binned ? 2 : 1);
 	y_start = crop->top - imx576_active_area.top;
-	height = crop->height;
-	if (binned) {
-		y_start += 2;
-		height = format->height * 2;
-	}
-	cci_write(imx576->regmap, CCS_R_X_ADDR_START, x_start, &ret);
+	cci_write(imx576->regmap, CCS_R_X_ADDR_START, 0, &ret);
 	cci_write(imx576->regmap, CCS_R_Y_ADDR_START, y_start, &ret);
-	cci_write(imx576->regmap, CCS_R_X_ADDR_END, x_start + crop->width - 1,
-		  &ret);
-	cci_write(imx576->regmap, CCS_R_Y_ADDR_END, y_start + height - 1,
+	cci_write(imx576->regmap, CCS_R_X_ADDR_END,
+		  imx576_active_area.width - 1, &ret);
+	cci_write(imx576->regmap, CCS_R_Y_ADDR_END, y_start + crop->height - 1,
 		  &ret);
 
 	/* Binning */
@@ -563,13 +636,12 @@ static int imx576_set_window(struct imx576 *imx576,
 	cci_write(imx576->regmap, CCS_R_SINGLE_DEFECT_CORRECT_EN,
 		  binned ? 0 : CCS_SINGLE_DEFECT_CORRECT_EN_ENABLE, &ret);
 	cci_write(imx576->regmap, CCI_REG8(0x3f14), 0x01, &ret);
-	cci_write(imx576->regmap, CCI_REG16(0x3f80), binned ? 0x0230 : 0x0172,
-		  &ret);
+	cci_write(imx576->regmap, CCI_REG16(0x3f80), mode->reg_3f80, &ret);
 	cci_write(imx576->regmap, CCI_REG16(0x3ffc), binned ? 0x0026 : 0x003c,
 		  &ret);
 
 	/* Digital crop */
-	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_X_OFFSET, 0, &ret);
+	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_X_OFFSET, x_offset, &ret);
 	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_Y_OFFSET, 0, &ret);
 	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_IMAGE_WIDTH, format->width, &ret);
 	cci_write(imx576->regmap, CCS_R_DIGITAL_CROP_IMAGE_HEIGHT, format->height, &ret);
@@ -633,8 +705,8 @@ static int imx576_pll_calculate(struct imx576 *imx576, u64 link_freq)
 			.max_pix_clk_freq_hz = 287500000,
 		},
 
-		.min_line_length_pck_bin = IMX576_LINE_LENGTH,
-		.min_line_length_pck = IMX576_LINE_LENGTH,
+		.min_line_length_pck_bin = IMX576_LINE_LENGTH_MIN,
+		.min_line_length_pck = IMX576_LINE_LENGTH_MIN,
 	};
 
 	memset(pll, 0, sizeof(*pll));
@@ -779,6 +851,7 @@ static const struct v4l2_subdev_video_ops imx576_video_ops = {
 static const struct v4l2_subdev_pad_ops imx576_pad_ops = {
 	.enum_mbus_code = imx576_enum_mbus_code,
 	.enum_frame_size = imx576_enum_frame_size,
+	.enum_frame_interval = imx576_enum_frame_interval,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = imx576_set_pad_format,
 	.get_selection = imx576_get_selection,
@@ -910,6 +983,7 @@ error_out:
 
 static int imx576_init_controls(struct imx576 *imx576)
 {
+	const struct imx576_mode *mode = &imx576_modes[0];
 	struct v4l2_fwnode_device_properties props;
 	u64 vblank_def, hblank_def;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
@@ -931,12 +1005,12 @@ static int imx576_init_controls(struct imx576 *imx576)
 		return ret;
 	}
 
-	vblank_def = IMX576_VBLANK_DEF - imx576_active_area.height;
-	lpfr = vblank_def + imx576_active_area.height;
+	vblank_def = mode->frame_length - mode->height;
+	lpfr = mode->frame_length;
 	imx576->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx576_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     IMX576_EXPOSURE_MIN,
-					     lpfr - IMX576_EXPOSURE_OFFSET,
+					     lpfr - mode->exposure_offset,
 					     IMX576_EXPOSURE_STEP,
 					     IMX576_EXPOSURE_DEFAULT);
 
@@ -962,7 +1036,7 @@ static int imx576_init_controls(struct imx576 *imx576)
 						   imx576->link_freq_index,
 						   link_freqs);
 
-	hblank_def =  IMX576_LINE_LENGTH - imx576_active_area.width;
+	hblank_def = mode->line_length - mode->width;
 	imx576->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx576_ctrl_ops,
 					   V4L2_CID_HBLANK, hblank_def,
 					   hblank_def, 1, hblank_def);
