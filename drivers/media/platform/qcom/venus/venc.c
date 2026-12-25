@@ -22,6 +22,8 @@
 #include "pm_helpers.h"
 
 #define NUM_B_FRAMES_MAX	4
+#define VENC_INPUT_FPS_WINDOW	16
+#define VENC_PERF_MODE_MIN_FPS	60
 
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
@@ -669,6 +671,36 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+static void venc_update_input_fps(struct venus_inst *inst, u64 timestamp)
+{
+	struct hfi_framerate frate;
+	u64 last = inst->input_ts;
+	u64 fps;
+
+	inst->input_ts = timestamp;
+	if (!last || timestamp <= last) {
+		inst->input_count = 0;
+		return;
+	}
+
+	if (!inst->input_count++)
+		inst->input_gap = U64_MAX;
+	inst->input_gap = min(inst->input_gap, timestamp - last);
+	if (inst->input_count < VENC_INPUT_FPS_WINDOW)
+		return;
+
+	inst->input_count = 0;
+	fps = div64_u64(NSEC_PER_SEC + inst->input_gap / 2, inst->input_gap);
+	fps = min_t(u64, fps, VENUS_MAX_FPS);
+	if (fps <= inst->fps + inst->fps / 5)
+		return;
+
+	inst->fps = fps;
+	frate.buffer_type = HFI_BUFFER_OUTPUT;
+	frate.framerate = fps * (1 << 16);
+	hfi_session_set_property(inst, HFI_PROPERTY_CONFIG_FRAME_RATE, &frate);
+}
+
 static int venc_set_perf_mode(struct venus_inst *inst)
 {
 	u32 max_load = inst->core->res->max_quality_load;
@@ -679,7 +711,8 @@ static int venc_set_perf_mode(struct venus_inst *inst)
 		return 0;
 
 	load = (u64)(ALIGN(inst->width, 16) / 16) *
-	       (ALIGN(inst->height, 16) / 16) * inst->fps;
+	       (ALIGN(inst->height, 16) / 16) *
+	       max_t(u64, inst->fps, VENC_PERF_MODE_MIN_FPS);
 	if (load > max_load &&
 	    inst->controls.enc.bitrate_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
 		mode = HFI_VENC_PERFMODE_POWER_SAVE;
@@ -1300,6 +1333,8 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	inst->sequence_cap = 0;
 	inst->sequence_out = 0;
+	inst->input_ts = 0;
+	inst->input_count = 0;
 
 	ret = venc_pm_get(inst);
 	if (ret)
@@ -1377,6 +1412,10 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 		mutex_unlock(&inst->lock);
 		return;
 	}
+
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    inst->streamon_out && inst->streamon_cap)
+		venc_update_input_fps(inst, vb->timestamp);
 
 	venus_helper_vb2_buf_queue(vb);
 	mutex_unlock(&inst->lock);

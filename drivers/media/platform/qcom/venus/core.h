@@ -453,6 +453,9 @@ enum venus_inst_modes {
  * @tss:		timestamp metadata
  * @payloads:		cache plane payload to use it for clock/BW scaling
  * @fps:		holds current FPS
+ * @input_ts:	timestamp of the last input buffer of an encoder
+ * @input_gap:	shortest time between input buffers of the current window
+ * @input_count:	number of input buffers in the current window
  * @timeperframe:	holds current time per frame structure
  * @fmt_out:	a reference to output format structure
  * @fmt_cap:	a reference to capture format structure
@@ -530,6 +533,9 @@ struct venus_inst {
 	struct venus_ts_metadata tss[VIDEO_MAX_FRAME];
 	unsigned long payloads[VIDEO_MAX_FRAME];
 	u64 fps;
+	u64 input_ts;
+	u64 input_gap;
+	u32 input_count;
 	struct v4l2_fract timeperframe;
 	const struct venus_format *fmt_out;
 	const struct venus_format *fmt_cap;
