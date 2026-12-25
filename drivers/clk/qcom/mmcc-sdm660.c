@@ -125,6 +125,7 @@ static struct clk_alpha_pll mmpll10 = {
 
 static const struct alpha_pll_config mmpll3_config = {
 	.l = 0x2e,
+	.alpha_en_mask = BIT(24),
 	.config_ctl_val = 0x4001055b,
 	.vco_val = 0x1 << 20,
 	.vco_mask = 0x3 << 20,
@@ -143,7 +144,7 @@ static struct clk_alpha_pll mmpll3 = {
 				.fw_name = "xo",
 			},
 			.num_parents = 1,
-			.ops = &clk_alpha_pll_ops,
+			.ops = &clk_alpha_pll_slew_ops,
 		},
 	},
 };
@@ -1084,11 +1085,13 @@ static struct clk_rcg2 video_core_clk_src = {
 	.hid_width = 5,
 	.parent_map = mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7_map,
 	.freq_tbl = ftbl_video_core_clk_src,
+	.rate_src = P_MMPLL3,
 	.clkr.hw.init = &(struct clk_init_data){
 		.name = "video_core_clk_src",
 		.parent_data = mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7,
 		.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7),
 		.ops = &clk_rcg2_ops,
+		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
