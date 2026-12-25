@@ -749,6 +749,42 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 }
 
 /*
+ * csid_get_lane_assign - Calculate lane assign by csiphy/tpg lane num
+ * @lane_cfg: CSI2 lane configuration
+ * @num_lanes: lane num
+ *
+ * Return lane assign
+ */
+static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg, int num_lanes)
+{
+	u32 lane_assign = 0;
+	int pos;
+	int i;
+
+	for (i = 0; i < num_lanes; i++) {
+		pos = lane_cfg ? lane_cfg->data[i].pos : i;
+		lane_assign |= pos << (i * LANE_CFG_BITWIDTH);
+	}
+
+	return lane_assign;
+}
+
+/*
+ * csid_update_phy_cfg - Take over the lane configuration of the linked CSIPHY
+ * @csid: CSID device
+ * @csiphy: CSIPHY device
+ */
+static void csid_update_phy_cfg(struct csid_device *csid,
+				struct csiphy_device *csiphy)
+{
+	struct csiphy_lanes_cfg *lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+
+	csid->phy.csiphy_id = csiphy->id;
+	csid->phy.lane_cnt = lane_cfg->num_data;
+	csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
+}
+
+/*
  * csid_set_stream - Enable/disable streaming on CSID module
  * @sd: CSID V4L2 subdevice
  * @enable: Requested streaming state
@@ -760,6 +796,7 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	struct media_pad *pad;
 	int ret;
 
 	if (enable) {
@@ -772,9 +809,14 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			}
 		}
 
-		if (!csid->testgen.enabled &&
-		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+		pad = media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]);
+		if (!csid->testgen.enabled && !pad)
 			return -ENOLINK;
+
+		if (pad && !csid->tpg_linked) {
+			sd = media_entity_to_v4l2_subdev(pad->entity);
+			csid_update_phy_cfg(csid, v4l2_get_subdevdata(sd));
+		}
 	}
 
 	if (csid->phy.need_vc_update) {
@@ -1217,27 +1259,6 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
 }
 
 /*
- * csid_get_lane_assign - Calculate lane assign by csiphy/tpg lane num
- * @lane_cfg: CSI2 lane configuration
- * @num_lanes: lane num
- *
- * Return lane assign
- */
-static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg, int num_lanes)
-{
-	u32 lane_assign = 0;
-	int pos;
-	int i;
-
-	for (i = 0; i < num_lanes; i++) {
-		pos = lane_cfg ? lane_cfg->data[i].pos : i;
-		lane_assign |= pos << (i * LANE_CFG_BITWIDTH);
-	}
-
-	return lane_assign;
-}
-
-/*
  * csid_link_setup - Setup CSID connections
  * @entity: Pointer to media entity structure
  * @local: Pointer to local pad
@@ -1261,7 +1282,6 @@ static int csid_link_setup(struct media_entity *entity,
 		struct tpg_device *tpg;
 		struct csid_device *csid;
 		struct csiphy_device *csiphy;
-		struct csiphy_lanes_cfg *lane_cfg;
 
 		sd = media_entity_to_v4l2_subdev(entity);
 		csid = v4l2_get_subdevdata(sd);
@@ -1288,11 +1308,7 @@ static int csid_link_setup(struct media_entity *entity,
 			if (!csiphy->cfg.csi2)
 				return -EPERM;
 
-			csid->phy.csiphy_id = csiphy->id;
-
-			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
-			csid->phy.lane_cnt = lane_cfg->num_data;
-			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
+			csid_update_phy_cfg(csid, csiphy);
 			csid->tpg_linked = false;
 		}
 	}
