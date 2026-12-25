@@ -31,7 +31,6 @@
 #define S5K4HAYX_WIDTH		3264
 #define S5K4HAYX_HEIGHT		2448
 #define S5K4HAYX_HTS			3688
-#define S5K4HAYX_VTS_DEF		2530
 #define S5K4HAYX_VTS_MAX		0xffff
 #define S5K4HAYX_EXP_MIN		4
 #define S5K4HAYX_EXP_MARGIN		6
@@ -111,28 +110,8 @@ static const struct cci_reg_sequence s5k4hayx_mode_regs[] = {
 	{ CCI_REG8(0x030e), 0x00 },
 	{ CCI_REG8(0x030f), 0xa7 },
 	{ CCI_REG8(0x3c17), 0x00 },
-	{ CCI_REG8(0x0340), 0x09 },
-	{ CCI_REG8(0x0341), 0xe2 },
 	{ CCI_REG8(0x0342), 0x0e },
 	{ CCI_REG8(0x0343), 0x68 },
-	{ CCI_REG8(0x0344), 0x00 },
-	{ CCI_REG8(0x0345), 0x08 },
-	{ CCI_REG8(0x0346), 0x00 },
-	{ CCI_REG8(0x0347), 0x08 },
-	{ CCI_REG8(0x0348), 0x0c },
-	{ CCI_REG8(0x0349), 0xc7 },
-	{ CCI_REG8(0x034a), 0x09 },
-	{ CCI_REG8(0x034b), 0x97 },
-	{ CCI_REG8(0x034c), 0x0c },
-	{ CCI_REG8(0x034d), 0xc0 },
-	{ CCI_REG8(0x034e), 0x09 },
-	{ CCI_REG8(0x034f), 0x90 },
-	{ CCI_REG8(0x0381), 0x01 },
-	{ CCI_REG8(0x0383), 0x01 },
-	{ CCI_REG8(0x0385), 0x01 },
-	{ CCI_REG8(0x0387), 0x01 },
-	{ CCI_REG8(0x0900), 0x00 },
-	{ CCI_REG8(0x0901), 0x00 },
 	{ CCI_REG8(0x0204), 0x00 },
 	{ CCI_REG8(0x0205), 0x20 },
 	{ CCI_REG8(0x0200), 0x0d },
@@ -150,6 +129,33 @@ static const struct cci_reg_sequence s5k4hayx_mode_regs[] = {
 	{ CCI_REG8(0x0101), 0x00 },
 };
 
+struct s5k4hayx_mode {
+	u32 width;
+	u32 height;
+	struct v4l2_rect crop;
+	u32 vts;
+	u8 y_odd_inc;
+	u8 binning;
+};
+
+static const struct s5k4hayx_mode s5k4hayx_modes[] = {
+	{
+		.width = 3264,
+		.height = 2448,
+		.crop = { .left = 0, .top = 0, .width = 3264, .height = 2448 },
+		.vts = 2530,
+		.y_odd_inc = 1,
+	},
+	{
+		.width = 800,
+		.height = 600,
+		.crop = { .left = 32, .top = 24, .width = 3200, .height = 2400 },
+		.vts = 632,
+		.y_odd_inc = 7,
+		.binning = 0x44,
+	},
+};
+
 struct s5k4hayx {
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -162,9 +168,11 @@ struct s5k4hayx {
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *test_pattern;
 	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *pixel_rate;
+	const struct s5k4hayx_mode *mode;
 };
 
 static inline struct s5k4hayx *to_s5k4hayx(struct v4l2_subdev *sd)
@@ -179,11 +187,11 @@ static int s5k4hayx_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret = 0;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
-		s64 exp_max = S5K4HAYX_HEIGHT + ctrl->val - S5K4HAYX_EXP_MARGIN;
-		s64 exp_val = min_t(s64, s->exposure->val, exp_max);
+		s64 exp_max = s->mode->height + ctrl->val - S5K4HAYX_EXP_MARGIN;
 
 		__v4l2_ctrl_modify_range(s->exposure, s->exposure->minimum,
-					 exp_max, s->exposure->step, exp_val);
+					 exp_max, s->exposure->step,
+					 min_t(s64, S5K4HAYX_EXP_DEF, exp_max));
 	}
 
 	if (!pm_runtime_get_if_in_use(dev))
@@ -198,7 +206,7 @@ static int s5k4hayx_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(s->regmap, S5K4HAYX_REG_VTS,
-				S5K4HAYX_HEIGHT + ctrl->val, NULL);
+				s->mode->height + ctrl->val, NULL);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = cci_write(s->regmap, S5K4HAYX_REG_TEST_PATTERN,
@@ -232,25 +240,52 @@ static int s5k4hayx_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index > 0 || fse->code != S5K4HAYX_MBUS_CODE)
+	if (fse->index >= ARRAY_SIZE(s5k4hayx_modes) ||
+	    fse->code != S5K4HAYX_MBUS_CODE)
 		return -EINVAL;
 
-	fse->min_width = S5K4HAYX_WIDTH;
-	fse->max_width = S5K4HAYX_WIDTH;
-	fse->min_height = S5K4HAYX_HEIGHT;
-	fse->max_height = S5K4HAYX_HEIGHT;
+	fse->min_width = s5k4hayx_modes[fse->index].width;
+	fse->max_width = fse->min_width;
+	fse->min_height = s5k4hayx_modes[fse->index].height;
+	fse->max_height = fse->min_height;
 	return 0;
+}
+
+static int s5k4hayx_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	if (fie->index > 0 || fie->code != S5K4HAYX_MBUS_CODE)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(s5k4hayx_modes); i++) {
+		const struct s5k4hayx_mode *mode = &s5k4hayx_modes[i];
+
+		if (fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		fie->interval.numerator = S5K4HAYX_HTS * mode->vts;
+		fie->interval.denominator = S5K4HAYX_PIXEL_RATE;
+		return 0;
+	}
+
+	return -EINVAL;
 }
 
 static int s5k4hayx_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_format *fmt)
 {
+	struct s5k4hayx *s = to_s5k4hayx(sd);
+	const struct s5k4hayx_mode *mode;
 	struct v4l2_mbus_framefmt *framefmt;
 
+	mode = v4l2_find_nearest_size(s5k4hayx_modes,
+				      ARRAY_SIZE(s5k4hayx_modes), width, height,
+				      fmt->format.width, fmt->format.height);
 	fmt->format.code = S5K4HAYX_MBUS_CODE;
-	fmt->format.width = S5K4HAYX_WIDTH;
-	fmt->format.height = S5K4HAYX_HEIGHT;
+	fmt->format.width = mode->width;
+	fmt->format.height = mode->height;
 	fmt->format.field = V4L2_FIELD_NONE;
 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
 	fmt->format.ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -259,6 +294,28 @@ static int s5k4hayx_set_pad_format(struct v4l2_subdev *sd,
 
 	framefmt = v4l2_subdev_state_get_format(state, fmt->pad);
 	*framefmt = fmt->format;
+	*v4l2_subdev_state_get_crop(state, fmt->pad) = mode->crop;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		u32 vblank = mode->vts - mode->height;
+		u32 hblank = S5K4HAYX_HTS - mode->width;
+		int ret;
+
+		s->mode = mode;
+		ret = __v4l2_ctrl_modify_range(s->vblank, vblank,
+					       S5K4HAYX_VTS_MAX - mode->height,
+					       1, vblank);
+		if (ret)
+			return ret;
+
+		ret = __v4l2_ctrl_s_ctrl(s->vblank, vblank);
+		if (ret)
+			return ret;
+
+		return __v4l2_ctrl_modify_range(s->hblank, hblank, hblank, 1,
+						hblank);
+	}
+
 	return 0;
 }
 
@@ -270,15 +327,41 @@ static int s5k4hayx_get_selection(struct v4l2_subdev *sd,
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-	case V4L2_SEL_TGT_CROP:
 		sel->r.left = 0;
 		sel->r.top = 0;
 		sel->r.width = S5K4HAYX_WIDTH;
 		sel->r.height = S5K4HAYX_HEIGHT;
 		return 0;
+	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, sel->pad);
+		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int s5k4hayx_set_window(struct s5k4hayx *s)
+{
+	const struct s5k4hayx_mode *mode = s->mode;
+	const struct v4l2_rect *crop = &mode->crop;
+	int ret = 0;
+
+	cci_write(s->regmap, CCI_REG16(0x0344), crop->left + 8, &ret);
+	cci_write(s->regmap, CCI_REG16(0x0346), crop->top + 8, &ret);
+	cci_write(s->regmap, CCI_REG16(0x0348), crop->left + crop->width + 7,
+		  &ret);
+	cci_write(s->regmap, CCI_REG16(0x034a), crop->top + crop->height + 7,
+		  &ret);
+	cci_write(s->regmap, CCI_REG16(0x034c), mode->width, &ret);
+	cci_write(s->regmap, CCI_REG16(0x034e), mode->height, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0381), 0x01, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0383), 0x01, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0385), 0x01, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0387), mode->y_odd_inc, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0900), mode->binning ? 1 : 0, &ret);
+	cci_write(s->regmap, CCI_REG8(0x0901), mode->binning, &ret);
+
+	return ret;
 }
 
 static int s5k4hayx_enable_streams(struct v4l2_subdev *sd,
@@ -299,6 +382,10 @@ static int s5k4hayx_enable_streams(struct v4l2_subdev *sd,
 
 	ret = cci_multi_reg_write(s->regmap, s5k4hayx_mode_regs,
 				  ARRAY_SIZE(s5k4hayx_mode_regs), NULL);
+	if (ret)
+		goto err_rpm_put;
+
+	ret = s5k4hayx_set_window(s);
 	if (ret)
 		goto err_rpm_put;
 
@@ -338,6 +425,10 @@ static int s5k4hayx_init_state(struct v4l2_subdev *sd,
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_TRY,
 		.pad = 0,
+		.format = {
+			.width = S5K4HAYX_WIDTH,
+			.height = S5K4HAYX_HEIGHT,
+		},
 	};
 
 	return s5k4hayx_set_pad_format(sd, state, &fmt);
@@ -350,6 +441,7 @@ static const struct v4l2_subdev_video_ops s5k4hayx_video_ops = {
 static const struct v4l2_subdev_pad_ops s5k4hayx_pad_ops = {
 	.enum_mbus_code = s5k4hayx_enum_mbus_code,
 	.enum_frame_size = s5k4hayx_enum_frame_size,
+	.enum_frame_interval = s5k4hayx_enum_frame_interval,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = s5k4hayx_set_pad_format,
 	.get_selection = s5k4hayx_get_selection,
@@ -473,19 +565,21 @@ static int s5k4hayx_init_controls(struct s5k4hayx *s, struct device *dev)
 {
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *hdl = &s->ctrls;
-	int hblank = S5K4HAYX_HTS - S5K4HAYX_WIDTH;
-	int vblank_def = S5K4HAYX_VTS_DEF - S5K4HAYX_HEIGHT;
+	const struct s5k4hayx_mode *mode = &s5k4hayx_modes[0];
+	int hblank = S5K4HAYX_HTS - mode->width;
+	int vblank_def = mode->vts - mode->height;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(dev, &props);
 	if (ret)
 		return ret;
 
+	s->mode = mode;
 	v4l2_ctrl_handler_init(hdl, 9);
 
 	s->exposure = v4l2_ctrl_new_std(hdl, &s5k4hayx_ctrl_ops,
 					V4L2_CID_EXPOSURE, S5K4HAYX_EXP_MIN,
-					S5K4HAYX_VTS_DEF - S5K4HAYX_EXP_MARGIN, 1,
+					mode->vts - S5K4HAYX_EXP_MARGIN, 1,
 					S5K4HAYX_EXP_DEF);
 	s->gain = v4l2_ctrl_new_std(hdl, &s5k4hayx_ctrl_ops,
 				    V4L2_CID_ANALOGUE_GAIN, S5K4HAYX_GAIN_MIN,
@@ -505,14 +599,10 @@ static int s5k4hayx_init_controls(struct s5k4hayx *s, struct device *dev)
 					      0, s5k4hayx_link_freqs);
 	if (s->link_freq)
 		s->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	{
-		struct v4l2_ctrl *hb;
-
-		hb = v4l2_ctrl_new_std(hdl, &s5k4hayx_ctrl_ops, V4L2_CID_HBLANK,
-				       hblank, hblank, 1, hblank);
-		if (hb)
-			hb->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	}
+	s->hblank = v4l2_ctrl_new_std(hdl, &s5k4hayx_ctrl_ops, V4L2_CID_HBLANK,
+				      hblank, hblank, 1, hblank);
+	if (s->hblank)
+		s->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	s->test_pattern = v4l2_ctrl_new_std_menu_items(hdl, &s5k4hayx_ctrl_ops,
 						V4L2_CID_TEST_PATTERN,
 						ARRAY_SIZE(s5k4hayx_test_pattern_menu) - 1,
@@ -592,6 +682,7 @@ static int s5k4hayx_probe(struct i2c_client *client)
 	if (ret)
 		goto err_ctrl_free;
 
+	s->sd.state_lock = s->ctrls.lock;
 	ret = v4l2_subdev_init_finalize(&s->sd);
 	if (ret)
 		goto err_entity_cleanup;
