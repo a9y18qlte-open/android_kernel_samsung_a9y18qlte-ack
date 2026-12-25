@@ -487,6 +487,35 @@ vcodec_control_v3(struct venus_core *core, u32 session_type, bool enable)
 		writel(1, ctrl);
 }
 
+static int vcodec_power_v3(struct venus_core *core, u32 session_type,
+			   struct clk **clks, int on)
+{
+	bool shared = core->res->vcodec_num == 1;
+	bool control;
+	int ret = 0;
+
+	mutex_lock(&core->vcodec_lock);
+
+	control = !shared || core->vcodec_users == ((on == POWER_ON) ? 0 : 1);
+	if (control)
+		vcodec_control_v3(core, session_type, true);
+
+	if (on == POWER_ON)
+		ret = vcodec_clks_enable(core, clks);
+	else
+		vcodec_clks_disable(core, clks);
+
+	if (control)
+		vcodec_control_v3(core, session_type, false);
+
+	if (!ret)
+		core->vcodec_users += (on == POWER_ON) ? 1 : -1;
+
+	mutex_unlock(&core->vcodec_lock);
+
+	return ret;
+}
+
 static int vdec_get_v3(struct device *dev)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
@@ -498,18 +527,9 @@ static int vdec_get_v3(struct device *dev)
 static int vdec_power_v3(struct device *dev, int on)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
-	int ret = 0;
 
-	vcodec_control_v3(core, VIDC_SESSION_TYPE_DEC, true);
-
-	if (on == POWER_ON)
-		ret = vcodec_clks_enable(core, core->vcodec0_clks);
-	else
-		vcodec_clks_disable(core, core->vcodec0_clks);
-
-	vcodec_control_v3(core, VIDC_SESSION_TYPE_DEC, false);
-
-	return ret;
+	return vcodec_power_v3(core, VIDC_SESSION_TYPE_DEC,
+			       core->vcodec0_clks, on);
 }
 
 static int venc_get_v3(struct device *dev)
@@ -523,18 +543,9 @@ static int venc_get_v3(struct device *dev)
 static int venc_power_v3(struct device *dev, int on)
 {
 	struct venus_core *core = dev_get_drvdata(dev);
-	int ret = 0;
 
-	vcodec_control_v3(core, VIDC_SESSION_TYPE_ENC, true);
-
-	if (on == POWER_ON)
-		ret = vcodec_clks_enable(core, core->vcodec1_clks);
-	else
-		vcodec_clks_disable(core, core->vcodec1_clks);
-
-	vcodec_control_v3(core, VIDC_SESSION_TYPE_ENC, false);
-
-	return ret;
+	return vcodec_power_v3(core, VIDC_SESSION_TYPE_ENC,
+			       core->vcodec1_clks, on);
 }
 
 static const struct venus_pm_ops pm_ops_v3 = {

@@ -183,6 +183,8 @@ struct venus_format {
  * @dev_enc:	convenience struct device pointer for encoder device
  * @use_tz:	a flag that suggests presence of trustzone
  * @fw:		structure of firmware parameters
+ * @vcodec_lock:	a lock for the power control of a shared vcodec core
+ * @vcodec_users:	number of devices that use a shared vcodec core
  * @lock:	a lock for this strucure
  * @instances:	a list_head of all instances
  * @insts_count:	num of instances
@@ -247,6 +249,8 @@ struct venus_core {
 		phys_addr_t mem_phys;
 		size_t mem_size;
 	} fw;
+	struct mutex vcodec_lock;
+	unsigned int vcodec_users;
 	struct mutex lock;
 	struct list_head instances;
 	atomic_t insts_count;
