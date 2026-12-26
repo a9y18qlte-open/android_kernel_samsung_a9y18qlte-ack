@@ -630,6 +630,7 @@
 		compatible = "atmel,24c128";
 		reg = <0x58>;
 		vcc-supply = <&vreg_l3b_2p8>;
+		vio-supply = <&vreg_l14a_1p8>;
 		read-only;
 	};
 };
