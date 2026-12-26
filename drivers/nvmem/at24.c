@@ -83,6 +83,7 @@ struct at24_data {
 
 	struct nvmem_device *nvmem;
 	struct regulator *vcc_reg;
+	struct regulator *vio_reg;
 	void (*read_post)(unsigned int off, char *buf, size_t count);
 
 	/*
@@ -433,6 +434,32 @@ static ssize_t at24_regmap_write(struct at24_data *at24, const char *buf,
 	return -ETIMEDOUT;
 }
 
+static int at24_power_on(struct at24_data *at24)
+{
+	int err;
+
+	err = regulator_enable(at24->vcc_reg);
+	if (err)
+		return err;
+
+	if (at24->vio_reg) {
+		err = regulator_enable(at24->vio_reg);
+		if (err) {
+			regulator_disable(at24->vcc_reg);
+			return err;
+		}
+	}
+
+	return 0;
+}
+
+static void at24_power_off(struct at24_data *at24)
+{
+	if (at24->vio_reg)
+		regulator_disable(at24->vio_reg);
+	regulator_disable(at24->vcc_reg);
+}
+
 static int at24_read(void *priv, unsigned int off, void *val, size_t count)
 {
 	struct at24_data *at24;
@@ -702,6 +729,15 @@ static int at24_probe(struct i2c_client *client)
 	if (IS_ERR(at24->vcc_reg))
 		return PTR_ERR(at24->vcc_reg);
 
+	at24->vio_reg = devm_regulator_get_optional(dev, "vio");
+	if (IS_ERR(at24->vio_reg)) {
+		if (PTR_ERR(at24->vio_reg) == -ENODEV)
+			at24->vio_reg = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(at24->vio_reg),
+					     "Failed to get vio regulator\n");
+	}
+
 	writable = !(flags & AT24_FLAG_READONLY);
 	if (writable) {
 		at24->write_max = min_t(unsigned int,
@@ -753,9 +789,9 @@ static int at24_probe(struct i2c_client *client)
 
 	full_power = acpi_dev_state_d0(&client->dev);
 	if (full_power) {
-		err = regulator_enable(at24->vcc_reg);
+		err = at24_power_on(at24);
 		if (err)
-			return dev_err_probe(dev, err, "Failed to enable vcc regulator\n");
+			return dev_err_probe(dev, err, "Failed to enable regulators\n");
 
 		pm_runtime_set_active(dev);
 	}
@@ -771,7 +807,7 @@ static int at24_probe(struct i2c_client *client)
 		if (err) {
 			pm_runtime_disable(dev);
 			if (!pm_runtime_status_suspended(dev))
-				regulator_disable(at24->vcc_reg);
+				at24_power_off(at24);
 			return -ENODEV;
 		}
 	}
@@ -780,7 +816,7 @@ static int at24_probe(struct i2c_client *client)
 	if (IS_ERR(at24->nvmem)) {
 		pm_runtime_disable(dev);
 		if (!pm_runtime_status_suspended(dev))
-			regulator_disable(at24->vcc_reg);
+			at24_power_off(at24);
 		return dev_err_probe(dev, PTR_ERR(at24->nvmem),
 				     "failed to register nvmem\n");
 	}
@@ -808,7 +844,7 @@ static void at24_remove(struct i2c_client *client)
 	pm_runtime_disable(&client->dev);
 	if (acpi_dev_state_d0(&client->dev)) {
 		if (!pm_runtime_status_suspended(&client->dev))
-			regulator_disable(at24->vcc_reg);
+			at24_power_off(at24);
 		pm_runtime_set_suspended(&client->dev);
 	}
 }
@@ -818,7 +854,8 @@ static int __maybe_unused at24_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct at24_data *at24 = i2c_get_clientdata(client);
 
-	return regulator_disable(at24->vcc_reg);
+	at24_power_off(at24);
+	return 0;
 }
 
 static int __maybe_unused at24_resume(struct device *dev)
@@ -826,7 +863,7 @@ static int __maybe_unused at24_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct at24_data *at24 = i2c_get_clientdata(client);
 
-	return regulator_enable(at24->vcc_reg);
+	return at24_power_on(at24);
 }
 
 static const struct dev_pm_ops at24_pm_ops = {
